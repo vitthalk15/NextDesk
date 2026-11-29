@@ -1,8 +1,6 @@
 "use client"
 
-import { useState } from "react"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { HugeiconsIcon } from "@hugeicons/react"
 import {
   ArrowUpDownIcon,
@@ -10,7 +8,7 @@ import {
   Logout01Icon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons"
-import { createClient } from "@/lib/supabase/client"
+import { useSignOut } from "@/hooks/use-sign-out"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import {
   DropdownMenu,
@@ -37,16 +35,14 @@ export type SidebarUser = {
 }
 
 export function SidebarUserMenu({ user }: { user: SidebarUser }) {
-  const router = useRouter()
   const { isMobile, setOpenMobile } = useSidebar()
-  const [signingOut, setSigningOut] = useState(false)
+  const { signOut, signingOut } = useSignOut()
 
   async function handleSignOut() {
-    setSigningOut(true)
-    const supabase = createClient()
-    await supabase.auth.signOut()
-    router.replace("/sign-in")
-    router.refresh()
+    const succeeded = await signOut()
+    if (succeeded && isMobile) {
+      setOpenMobile(false)
+    }
   }
 
   return (

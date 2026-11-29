@@ -8,13 +8,13 @@ export default function Home() {
         <div className="flex items-center gap-3">
           <Link
             href="/sign-in"
-            className="rounded-full px-4 py-2 text-sm font-medium text-[#1c1914] hover:bg-[#1c1914]/5"
+            className="rounded-full px-4 py-2 text-sm font-medium text-[#1c1914] transition hover:bg-[#1c1914]/5"
           >
             Sign in
           </Link>
           <Link
             href="/sign-up"
-            className="rounded-full bg-[#168BFF] px-4 py-2 text-sm font-medium text-white transition hover:bg-[#0f7ae5]"
+            className="rounded-full bg-[#0969DA] px-4 py-2 text-sm font-medium text-white transition hover:bg-[#0550AE]"
           >
             Create account
           </Link>
@@ -34,13 +34,13 @@ export default function Home() {
         <div className="mt-10 flex flex-wrap gap-3">
           <Link
             href="/sign-up"
-            className="inline-flex h-11 items-center rounded-full bg-[#168BFF] px-5 text-sm font-medium text-white transition hover:bg-[#0f7ae5]"
+            className="inline-flex h-11 items-center rounded-full bg-[#0969DA] px-5 text-sm font-medium text-white transition hover:bg-[#0550AE]"
           >
             Get started
           </Link>
           <Link
             href="/dashboard"
-            className="inline-flex h-11 items-center rounded-full border border-[#1c1914]/15 bg-white px-5 text-sm font-medium"
+            className="inline-flex h-11 items-center rounded-full border border-[#1c1914]/15 bg-white px-5 text-sm font-medium text-[#1c1914] transition hover:bg-white/80"
           >
             Go to dashboard
           </Link>

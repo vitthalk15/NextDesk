@@ -7,16 +7,10 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
+import { getSafeNextPath } from "@/lib/auth/safe-redirect"
 import { createClient } from "@/lib/supabase/client"
 
 type AuthMode = "sign-in" | "sign-up"
-
-function getSafeNext(next: string | null) {
-  if (next && next.startsWith("/") && !next.startsWith("//")) {
-    return next
-  }
-  return "/dashboard"
-}
 
 function GoogleMark() {
   return (
@@ -44,7 +38,7 @@ function GoogleMark() {
 export function AuthForm({ mode }: { mode: AuthMode }) {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const nextPath = getSafeNext(searchParams.get("next"))
+  const nextPath = getSafeNextPath(searchParams.get("next"))
   const paramError = searchParams.get("error")
   const hasExplicitNext = searchParams.has("next")
   const nextQuery = hasExplicitNext
@@ -108,7 +102,11 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
         return
       }
 
-      router.replace(nextPath)
+      const safeDestination = getSafeNextPath(
+        searchParams.get("next"),
+        window.location.origin
+      )
+      router.replace(safeDestination)
       router.refresh()
       return
     }
@@ -125,7 +123,11 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
       return
     }
 
-    router.replace(nextPath)
+    const safeDestination = getSafeNextPath(
+      searchParams.get("next"),
+      window.location.origin
+    )
+    router.replace(safeDestination)
     router.refresh()
   }
 
