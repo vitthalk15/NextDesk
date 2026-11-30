@@ -11,7 +11,9 @@ import type {
   WorkExperienceRecord,
 } from "@/lib/profile/types"
 
-function normalizeAdditionalLinks(value: Json | null | undefined): AdditionalLink[] {
+function normalizeAdditionalLinks(
+  value: Json | null | undefined
+): AdditionalLink[] {
   if (!Array.isArray(value)) return []
   return value
     .map((entry) => {
@@ -19,7 +21,8 @@ function normalizeAdditionalLinks(value: Json | null | undefined): AdditionalLin
         return null
       }
       const record = entry as Record<string, unknown>
-      const label = typeof record.label === "string" ? record.label.trim() : ""
+      const label =
+        typeof record.label === "string" ? record.label.trim() : ""
       const url = typeof record.url === "string" ? record.url.trim() : ""
       if (!label && !url) return null
       return { label, url }
@@ -27,11 +30,15 @@ function normalizeAdditionalLinks(value: Json | null | undefined): AdditionalLin
     .filter((item): item is AdditionalLink => Boolean(item))
 }
 
+export type FullProfileQueryResult =
+  | { ok: true; data: FullProfileData }
+  | { ok: false; error: string }
+
 export async function getUserFullProfile(
   supabase: SupabaseClient<Database>,
   userId: string,
   fallback: { email: string; fullName?: string }
-): Promise<FullProfileData> {
+): Promise<FullProfileQueryResult> {
   const [
     profileRes,
     workRes,
@@ -70,8 +77,26 @@ export async function getUserFullProfile(
     supabase
       .from("resumes")
       .select("*", { count: "exact", head: true })
-      .eq("user_id", userId),
+      .eq("user_id", userId)
+      .is("deleted_at", null),
   ])
+
+  const firstError =
+    profileRes.error ??
+    workRes.error ??
+    eduRes.error ??
+    skillsRes.error ??
+    projRes.error ??
+    certRes.error ??
+    resumeCountRes.error
+
+  if (firstError) {
+    console.error("Failed to load full profile data:", firstError.message)
+    return {
+      ok: false,
+      error: "Unable to load your profile right now. Please retry.",
+    }
+  }
 
   const row = profileRes.data
 
@@ -83,7 +108,8 @@ export async function getUserFullProfile(
     phone: row?.phone ?? "",
     location: row?.location ?? "",
     headline: row?.headline ?? "",
-    professional_summary: row?.professional_summary ?? row?.summary ?? "",
+    // Authoritative column only: do not fall back to legacy `summary`
+    professional_summary: row?.professional_summary ?? "",
     linkedin_url: row?.linkedin_url ?? "",
     github_url: row?.github_url ?? "",
     website_url: row?.website_url ?? "",
@@ -149,12 +175,15 @@ export async function getUserFullProfile(
   )
 
   return {
-    profile,
-    workExperiences,
-    educations,
-    skills,
-    projects,
-    certifications,
-    hasResume: (resumeCountRes.count ?? 0) > 0,
+    ok: true,
+    data: {
+      profile,
+      workExperiences,
+      educations,
+      skills,
+      projects,
+      certifications,
+      hasResume: (resumeCountRes.count ?? 0) > 0,
+    },
   }
 }

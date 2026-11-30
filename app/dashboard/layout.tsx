@@ -52,12 +52,30 @@ async function DashboardOnboardingGate({
 
   const status = await getResumeOnboardingStatus(supabase, userId)
 
+  if (status.status === "error") {
+    return (
+      <OnboardingProvider
+        needsOnboarding={true}
+        userEmail={email}
+        userName={userName}
+        statusError={status.error}
+      >
+        {children}
+      </OnboardingProvider>
+    )
+  }
+
   return (
     <OnboardingProvider
       needsOnboarding={status.needsOnboarding}
       userEmail={email}
       userName={userName}
-      initialFailedResume={status.failedResume}
+      initialActivePendingResume={
+        status.status === "required" ? status.activePendingResume : null
+      }
+      initialFailedResume={
+        status.status === "required" ? status.failedResume : null
+      }
     >
       {children}
     </OnboardingProvider>

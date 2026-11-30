@@ -1,8 +1,7 @@
 "use client"
 
-import { useState, useTransition } from "react"
+import { useRef, useState } from "react"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { HugeiconsIcon } from "@hugeicons/react"
 import {
   Briefcase01Icon,
@@ -46,6 +45,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
 import type {
+  ActionResponse,
   AdditionalLink,
   CertificationRecord,
   EducationRecord,
@@ -54,6 +54,7 @@ import type {
   SkillRecord,
   WorkExperienceRecord,
 } from "@/lib/profile/types"
+import { MAX_RESPONSIBILITY_LENGTH } from "@/lib/resume/schema"
 
 interface ProfileFormProps {
   initialData: FullProfileData
@@ -66,8 +67,59 @@ function makeTempId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
 }
 
+function isSkillRowTouched(s: SkillRecord): boolean {
+  return Boolean(s.name.trim() || s.category.trim())
+}
+
+function isWorkExperienceRowTouched(w: WorkExperienceRecord): boolean {
+  return Boolean(
+    w.company.trim() ||
+      w.title.trim() ||
+      w.start_date.trim() ||
+      w.end_date.trim() ||
+      w.is_current ||
+      w.responsibilities.some((r) => r.trim())
+  )
+}
+
+function isEducationRowTouched(ed: EducationRecord): boolean {
+  return Boolean(
+    ed.institution.trim() ||
+      ed.degree.trim() ||
+      ed.field_of_study.trim() ||
+      ed.start_date.trim() ||
+      ed.end_date.trim() ||
+      ed.description.trim()
+  )
+}
+
+function isProjectRowTouched(
+  proj: ProjectRecord,
+  editedTechText: string | undefined
+): boolean {
+  return Boolean(
+    proj.name.trim() ||
+      proj.description.trim() ||
+      proj.url.trim() ||
+      proj.start_date.trim() ||
+      proj.end_date.trim() ||
+      (editedTechText !== undefined
+        ? editedTechText.trim()
+        : proj.technologies.some((t) => t.trim()))
+  )
+}
+
+function isCertificationRowTouched(cert: CertificationRecord): boolean {
+  return Boolean(
+    cert.name.trim() ||
+      cert.issuer.trim() ||
+      cert.issue_date.trim() ||
+      cert.expiry_date.trim() ||
+      cert.credential_url.trim()
+  )
+}
+
 export function ProfileForm({ initialData }: ProfileFormProps) {
-  const router = useRouter()
   const { profile: initialProfile, hasResume } = initialData
 
   const [activeTab, setActiveTab] = useState("personal")
@@ -102,46 +154,47 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
     initialData.educations
   )
 
-  // 6. Projects
+  // 6. Projects (only populate projectTechDrafts when user edits a project's technologies)
   const [projects, setProjects] = useState<ProjectRecord[]>(
     initialData.projects
   )
   const [projectTechDrafts, setProjectTechDrafts] = useState<
     Record<string, string>
-  >(() =>
-    Object.fromEntries(
-      initialData.projects.map((p) => [p.id, p.technologies.join(", ")])
-    )
-  )
+  >({})
 
   // 7. Certifications
   const [certifications, setCertifications] = useState<CertificationRecord[]>(
     initialData.certifications
   )
 
-  const [savingSection, setSavingSection] = useState<string | null>(null)
-  const [isPending, startTransition] = useTransition()
+  // Per-section saving state + revision counters so in-flight saves never overwrite newer edits
+  const [savingSections, setSavingSections] = useState<Record<string, boolean>>(
+    {}
+  )
+  const sectionRevisionRef = useRef<Record<string, number>>({})
 
-  const isEmptyProfile =
-    !hasResume &&
-    !fullName.trim() &&
-    !headline.trim() &&
-    !summary.trim() &&
-    skills.length === 0 &&
-    workExperiences.length === 0 &&
-    educations.length === 0 &&
-    projects.length === 0 &&
-    certifications.length === 0
+  function bumpRevision(section: string) {
+    sectionRevisionRef.current[section] =
+      (sectionRevisionRef.current[section] ?? 0) + 1
+  }
 
-  function runSectionSave(
+  function isSectionSaving(section: string): boolean {
+    return Boolean(savingSections[section])
+  }
+
+  async function runSectionSave<T>(
     section: string,
     label: string,
-    action: () => Promise<{ success: boolean; error?: string }>
+    action: () => Promise<ActionResponse<T>>,
+    onCommittedIfUnchanged?: (data: T, submittedRev: number) => void
   ) {
-    setSavingSection(section)
-    startTransition(async () => {
+    if (isSectionSaving(section)) return
+
+    const submittedRev = sectionRevisionRef.current[section] ?? 0
+    setSavingSections((prev) => ({ ...prev, [section]: true }))
+
+    try {
       const result = await action()
-      setSavingSection(null)
       if (!result.success) {
         toast.add({
           type: "error",
@@ -151,24 +204,42 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
         })
         return
       }
+
+      if (
+        result.data !== undefined &&
+        onCommittedIfUnchanged &&
+        (sectionRevisionRef.current[section] ?? 0) === submittedRev
+      ) {
+        onCommittedIfUnchanged(result.data, submittedRev)
+      }
+
       toast.add({
         type: "success",
         title: `${label} saved`,
         description: "Your profile changes have been persisted.",
       })
-      router.refresh()
-    })
+    } catch (err) {
+      toast.add({
+        type: "error",
+        title: `Could not confirm ${label} save`,
+        description:
+          err instanceof Error
+            ? err.message
+            : "Network error while saving. Please check your connection and retry.",
+      })
+    } finally {
+      setSavingSections((prev) => ({ ...prev, [section]: false }))
+    }
   }
 
   function handleSavePersonal(e: React.FormEvent) {
     e.preventDefault()
-    runSectionSave("personal", "Personal Information", () =>
+    void runSectionSave("personal", "Personal Information", () =>
       updateProfile({
         full_name: fullName,
         phone,
         location,
         headline,
-        professional_summary: summary,
         linkedin_url: linkedinUrl,
         github_url: githubUrl,
         website_url: websiteUrl,
@@ -179,7 +250,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
 
   function handleSaveSummary(e: React.FormEvent) {
     e.preventDefault()
-    runSectionSave("summary", "Professional Summary", () =>
+    void runSectionSave("summary", "Professional Summary", () =>
       updateProfessionalSummary(summary)
     )
   }
@@ -205,26 +276,35 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
     }
 
     if (additions.length > 0) {
+      bumpRevision("skills")
       setSkills((prev) => [...prev, ...additions])
     }
     setNewSkillName("")
   }
 
   function handleSaveSkills() {
-    runSectionSave("skills", "Skills", async () => {
-      const res = await updateSkills(skills)
-      if (res.success && res.data) {
-        setSkills(res.data)
-      }
-      return res
-    })
+    const touched = skills.filter(isSkillRowTouched)
+    const missingName = touched.find((s) => !s.name.trim())
+    if (missingName) {
+      toast.add({
+        type: "error",
+        title: "Invalid skill entry",
+        description: "Each skill entry must have a non-empty skill name.",
+      })
+      return
+    }
+
+    void runSectionSave(
+      "skills",
+      "Skills",
+      () => updateSkills(touched),
+      (saved) => setSkills(saved)
+    )
   }
 
   function handleSaveWorkExperiences() {
-    const cleaned = workExperiences.filter(
-      (w) => w.company.trim() || w.title.trim()
-    )
-    const missingRequired = cleaned.find(
+    const touched = workExperiences.filter(isWorkExperienceRowTouched)
+    const missingRequired = touched.find(
       (w) => !w.company.trim() || !w.title.trim()
     )
     if (missingRequired) {
@@ -232,25 +312,34 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
         type: "error",
         title: "Missing work experience details",
         description:
-          "Each work experience requires both Company Name and Job Title.",
+          "Each work experience entry requires both Company Name and Job Title.",
       })
       return
     }
-    runSectionSave("experience", "Work Experience", async () => {
-      const res = await updateWorkExperiences(cleaned)
-      if (res.success && res.data) {
-        setWorkExperiences(res.data)
-      }
-      return res
-    })
+
+    const tooLongBullet = touched.find((w) =>
+      w.responsibilities.some((r) => r.trim().length > MAX_RESPONSIBILITY_LENGTH)
+    )
+    if (tooLongBullet) {
+      toast.add({
+        type: "error",
+        title: "Responsibility bullet too long",
+        description: `Each bullet point must be ${MAX_RESPONSIBILITY_LENGTH} characters or fewer.`,
+      })
+      return
+    }
+
+    void runSectionSave(
+      "experience",
+      "Work Experience",
+      () => updateWorkExperiences(touched),
+      (saved) => setWorkExperiences(saved)
+    )
   }
 
   function handleSaveEducations() {
-    const cleaned = educations.filter(
-      (ed) =>
-        ed.institution.trim() || ed.degree.trim() || ed.field_of_study.trim()
-    )
-    const missingInst = cleaned.find((ed) => !ed.institution.trim())
+    const touched = educations.filter(isEducationRowTouched)
+    const missingInst = touched.find((ed) => !ed.institution.trim())
     if (missingInst) {
       toast.add({
         type: "error",
@@ -259,57 +348,57 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
       })
       return
     }
-    runSectionSave("education", "Education", async () => {
-      const res = await updateEducations(cleaned)
-      if (res.success && res.data) {
-        setEducations(res.data)
-      }
-      return res
-    })
+
+    void runSectionSave(
+      "education",
+      "Education",
+      () => updateEducations(touched),
+      (saved) => setEducations(saved)
+    )
   }
 
   function handleSaveProjects() {
-    const prepared = projects
-      .map((proj) => ({
-        ...proj,
-        technologies: (
-          projectTechDrafts[proj.id] ?? proj.technologies.join(", ")
-        )
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
-      }))
-      .filter((proj) => proj.name.trim() || proj.description.trim())
-
-    const missingName = prepared.find((p) => !p.name.trim())
+    const touched = projects.filter((proj) =>
+      isProjectRowTouched(proj, projectTechDrafts[proj.id])
+    )
+    const missingName = touched.find((p) => !p.name.trim())
     if (missingName) {
       toast.add({
         type: "error",
         title: "Missing project name",
-        description: "Each project entry must have a Project Name.",
+        description: "Each project entry must include a Project Name.",
       })
       return
     }
 
-    runSectionSave("projects", "Projects", async () => {
-      const res = await updateProjects(prepared)
-      if (res.success && res.data) {
-        setProjects(res.data)
-        setProjectTechDrafts(
-          Object.fromEntries(
-            res.data.map((p) => [p.id, p.technologies.join(", ")])
-          )
-        )
+    // Preserve original technologies array when user did not edit the technology input
+    const prepared = touched.map((proj) => {
+      if (!Object.prototype.hasOwnProperty.call(projectTechDrafts, proj.id)) {
+        return proj
       }
-      return res
+      return {
+        ...proj,
+        technologies: projectTechDrafts[proj.id]
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean),
+      }
     })
+
+    void runSectionSave(
+      "projects",
+      "Projects",
+      () => updateProjects(prepared),
+      (saved) => {
+        setProjects(saved)
+        setProjectTechDrafts({})
+      }
+    )
   }
 
   function handleSaveCertifications() {
-    const cleaned = certifications.filter(
-      (c) => c.name.trim() || c.issuer.trim()
-    )
-    const missingName = cleaned.find((c) => !c.name.trim())
+    const touched = certifications.filter(isCertificationRowTouched)
+    const missingName = touched.find((c) => !c.name.trim())
     if (missingName) {
       toast.add({
         type: "error",
@@ -318,14 +407,40 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
       })
       return
     }
-    runSectionSave("certifications", "Certifications", async () => {
-      const res = await updateCertifications(cleaned)
-      if (res.success && res.data) {
-        setCertifications(res.data)
-      }
-      return res
-    })
+
+    void runSectionSave(
+      "certifications",
+      "Certifications",
+      () => updateCertifications(touched),
+      (saved) => setCertifications(saved)
+    )
   }
+
+  // Only count valid entries matching each section's required-field rules
+  const validSkillsCount = skills.filter((s) => s.name.trim().length > 0).length
+  const validWorkExperiences = workExperiences.filter(
+    (w) => w.company.trim().length > 0 && w.title.trim().length > 0
+  )
+  const validEducationsCount = educations.filter(
+    (ed) => ed.institution.trim().length > 0
+  ).length
+  const validProjectsCount = projects.filter(
+    (p) => p.name.trim().length > 0
+  ).length
+  const validCertificationsCount = certifications.filter(
+    (c) => c.name.trim().length > 0
+  ).length
+
+  const isEmptyProfile =
+    !hasResume &&
+    !fullName.trim() &&
+    !headline.trim() &&
+    !summary.trim() &&
+    validSkillsCount === 0 &&
+    validWorkExperiences.length === 0 &&
+    validEducationsCount === 0 &&
+    validProjectsCount === 0 &&
+    validCertificationsCount === 0
 
   const completenessInput = {
     fullName,
@@ -337,14 +452,14 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
     websiteUrl,
     additionalLinks,
     summary,
-    skillsCount: skills.length,
-    workExperiencesCount: workExperiences.length,
-    hasWorkResponsibilities: workExperiences.some((w) =>
+    skillsCount: validSkillsCount,
+    workExperiencesCount: validWorkExperiences.length,
+    hasWorkResponsibilities: validWorkExperiences.some((w) =>
       w.responsibilities.some((r) => r.trim().length > 0)
     ),
-    educationsCount: educations.length,
-    projectsCount: projects.length,
-    certificationsCount: certifications.length,
+    educationsCount: validEducationsCount,
+    projectsCount: validProjectsCount,
+    certificationsCount: validCertificationsCount,
   }
 
   return (
@@ -438,7 +553,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
             <HugeiconsIcon icon={SparklesIcon} size={14} />
             <span>Skills</span>
             <span className="rounded-full bg-slate-200/70 px-1.5 py-0.2 text-[10px] font-semibold text-slate-600">
-              {skills.length}
+              {validSkillsCount}
             </span>
           </TabsTrigger>
 
@@ -512,10 +627,11 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
               <form onSubmit={handleSavePersonal} className="space-y-4">
                 <div className="grid gap-4 sm:grid-cols-2">
                   <Field>
-                    <FieldLabel htmlFor="full_name">Full Name</FieldLabel>
+                    <FieldLabel htmlFor="profile-full-name">Full Name</FieldLabel>
                     <Input
-                      id="full_name"
+                      id="profile-full-name"
                       value={fullName}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Ada Lovelace"
                       className="h-9 bg-white"
@@ -523,9 +639,9 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field>
-                    <FieldLabel htmlFor="email">Account Email</FieldLabel>
+                    <FieldLabel htmlFor="profile-email">Account Email</FieldLabel>
                     <Input
-                      id="email"
+                      id="profile-email"
                       type="email"
                       value={initialProfile.email}
                       readOnly
@@ -538,10 +654,11 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field>
-                    <FieldLabel htmlFor="phone">Phone</FieldLabel>
+                    <FieldLabel htmlFor="profile-phone">Phone</FieldLabel>
                     <Input
-                      id="phone"
+                      id="profile-phone"
                       value={phone}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setPhone(e.target.value)}
                       placeholder="+1 (555) 123-4567"
                       className="h-9 bg-white"
@@ -549,10 +666,11 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field>
-                    <FieldLabel htmlFor="location">Location</FieldLabel>
+                    <FieldLabel htmlFor="profile-location">Location</FieldLabel>
                     <Input
-                      id="location"
+                      id="profile-location"
                       value={location}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setLocation(e.target.value)}
                       placeholder="San Francisco, CA"
                       className="h-9 bg-white"
@@ -560,12 +678,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field className="sm:col-span-2">
-                    <FieldLabel htmlFor="headline">
+                    <FieldLabel htmlFor="profile-headline">
                       Professional Headline
                     </FieldLabel>
                     <Input
-                      id="headline"
+                      id="profile-headline"
                       value={headline}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setHeadline(e.target.value)}
                       placeholder="Senior Full-Stack Engineer"
                       className="h-9 bg-white"
@@ -573,10 +692,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field>
-                    <FieldLabel htmlFor="linkedin_url">LinkedIn URL</FieldLabel>
+                    <FieldLabel htmlFor="profile-linkedin-url">
+                      LinkedIn URL
+                    </FieldLabel>
                     <Input
-                      id="linkedin_url"
+                      id="profile-linkedin-url"
                       value={linkedinUrl}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setLinkedinUrl(e.target.value)}
                       placeholder="https://linkedin.com/in/username"
                       className="h-9 bg-white"
@@ -584,10 +706,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field>
-                    <FieldLabel htmlFor="github_url">GitHub URL</FieldLabel>
+                    <FieldLabel htmlFor="profile-github-url">
+                      GitHub URL
+                    </FieldLabel>
                     <Input
-                      id="github_url"
+                      id="profile-github-url"
                       value={githubUrl}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setGithubUrl(e.target.value)}
                       placeholder="https://github.com/username"
                       className="h-9 bg-white"
@@ -595,12 +720,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </Field>
 
                   <Field className="sm:col-span-2">
-                    <FieldLabel htmlFor="website_url">
+                    <FieldLabel htmlFor="profile-website-url">
                       Personal Website / Portfolio
                     </FieldLabel>
                     <Input
-                      id="website_url"
+                      id="profile-website-url"
                       value={websiteUrl}
+                      disabled={isSectionSaving("personal")}
                       onChange={(e) => setWebsiteUrl(e.target.value)}
                       placeholder="https://yourportfolio.dev"
                       className="h-9 bg-white"
@@ -623,6 +749,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       type="button"
                       variant="outline"
                       size="sm"
+                      disabled={isSectionSaving("personal")}
                       onClick={() =>
                         setAdditionalLinks((prev) => [
                           ...prev,
@@ -639,33 +766,48 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   {additionalLinks.map((link, idx) => (
                     <div
                       key={`add-link-${idx}`}
-                      className="grid items-center gap-2 sm:grid-cols-[0.8fr_1.6fr_auto]"
+                      className="grid items-end gap-2 sm:grid-cols-[0.8fr_1.6fr_auto]"
                     >
-                      <Input
-                        value={link.label}
-                        onChange={(e) => {
-                          const next = [...additionalLinks]
-                          next[idx] = { ...next[idx], label: e.target.value }
-                          setAdditionalLinks(next)
-                        }}
-                        placeholder="Label (e.g. Dribbble)"
-                        className="h-8 bg-white"
-                      />
-                      <Input
-                        value={link.url}
-                        onChange={(e) => {
-                          const next = [...additionalLinks]
-                          next[idx] = { ...next[idx], url: e.target.value }
-                          setAdditionalLinks(next)
-                        }}
-                        placeholder="https://..."
-                        className="h-8 bg-white"
-                      />
+                      <Field>
+                        <FieldLabel htmlFor={`profile-add-link-label-${idx}`}>
+                          Label
+                        </FieldLabel>
+                        <Input
+                          id={`profile-add-link-label-${idx}`}
+                          value={link.label}
+                          disabled={isSectionSaving("personal")}
+                          onChange={(e) => {
+                            const next = [...additionalLinks]
+                            next[idx] = { ...next[idx], label: e.target.value }
+                            setAdditionalLinks(next)
+                          }}
+                          placeholder="Label (e.g. Dribbble)"
+                          className="h-8 bg-white"
+                        />
+                      </Field>
+                      <Field>
+                        <FieldLabel htmlFor={`profile-add-link-url-${idx}`}>
+                          URL
+                        </FieldLabel>
+                        <Input
+                          id={`profile-add-link-url-${idx}`}
+                          value={link.url}
+                          disabled={isSectionSaving("personal")}
+                          onChange={(e) => {
+                            const next = [...additionalLinks]
+                            next[idx] = { ...next[idx], url: e.target.value }
+                            setAdditionalLinks(next)
+                          }}
+                          placeholder="https://..."
+                          className="h-8 bg-white"
+                        />
+                      </Field>
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon-sm"
                         aria-label="Remove link"
+                        disabled={isSectionSaving("personal")}
                         onClick={() =>
                           setAdditionalLinks((prev) =>
                             prev.filter((_, i) => i !== idx)
@@ -683,10 +825,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   <Button
                     type="submit"
                     size="sm"
-                    disabled={isPending && savingSection === "personal"}
+                    disabled={isSectionSaving("personal")}
                     className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                   >
-                    {isPending && savingSection === "personal" ? (
+                    {isSectionSaving("personal") ? (
                       <Spinner className="size-3.5" />
                     ) : null}
                     Save Personal Info
@@ -720,21 +862,26 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
             </CardHeader>
             <CardContent className="pt-5">
               <form onSubmit={handleSaveSummary} className="space-y-4">
-                <Textarea
-                  value={summary}
-                  onChange={(e) => setSummary(e.target.value)}
-                  rows={5}
-                  placeholder="Write a brief summary of your experience, technical focus, and career goals..."
-                  className="min-h-32 resize-y bg-white p-3 text-xs leading-relaxed"
-                />
+                <Field>
+                  <FieldLabel htmlFor="profile-summary">Summary</FieldLabel>
+                  <Textarea
+                    id="profile-summary"
+                    value={summary}
+                    disabled={isSectionSaving("summary")}
+                    onChange={(e) => setSummary(e.target.value)}
+                    rows={5}
+                    placeholder="Write a brief summary of your experience, technical focus, and career goals..."
+                    className="min-h-32 resize-y bg-white p-3 text-xs leading-relaxed"
+                  />
+                </Field>
                 <div className="flex justify-end border-t border-slate-100 pt-4">
                   <Button
                     type="submit"
                     size="sm"
-                    disabled={isPending && savingSection === "summary"}
+                    disabled={isSectionSaving("summary")}
                     className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                   >
-                    {isPending && savingSection === "summary" ? (
+                    {isSectionSaving("summary") ? (
                       <Spinner className="size-3.5" />
                     ) : null}
                     Save Summary
@@ -766,34 +913,49 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   </div>
                 </div>
                 <Badge variant="outline" className="text-[11px] text-slate-600">
-                  {skills.length} skills
+                  {validSkillsCount} skills
                 </Badge>
               </div>
             </CardHeader>
             <CardContent className="space-y-4 pt-5">
-              <div className="grid gap-2 sm:grid-cols-[1.5fr_1fr_auto]">
-                <Input
-                  value={newSkillName}
-                  onChange={(e) => setNewSkillName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault()
-                      addSkillTag()
-                    }
-                  }}
-                  placeholder="Add skill(s), comma-separated (e.g. TypeScript, Next.js)"
-                  className="h-9 bg-white"
-                />
-                <Input
-                  value={newSkillCategory}
-                  onChange={(e) => setNewSkillCategory(e.target.value)}
-                  placeholder="Category (optional, e.g. Frontend)"
-                  className="h-9 bg-white"
-                />
+              <div className="grid items-end gap-2 sm:grid-cols-[1.5fr_1fr_auto]">
+                <Field>
+                  <FieldLabel htmlFor="profile-new-skill-name">
+                    Add Skill(s)
+                  </FieldLabel>
+                  <Input
+                    id="profile-new-skill-name"
+                    value={newSkillName}
+                    disabled={isSectionSaving("skills")}
+                    onChange={(e) => setNewSkillName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault()
+                        addSkillTag()
+                      }
+                    }}
+                    placeholder="Comma-separated (e.g. TypeScript, Next.js)"
+                    className="h-9 bg-white"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="profile-new-skill-category">
+                    Category (optional)
+                  </FieldLabel>
+                  <Input
+                    id="profile-new-skill-category"
+                    value={newSkillCategory}
+                    disabled={isSectionSaving("skills")}
+                    onChange={(e) => setNewSkillCategory(e.target.value)}
+                    placeholder="e.g. Frontend"
+                    className="h-9 bg-white"
+                  />
+                </Field>
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={isSectionSaving("skills")}
                   onClick={addSkillTag}
                   className="h-9 rounded-lg border-slate-200 px-3 text-xs"
                 >
@@ -810,8 +972,11 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 py-1 pr-2 pl-3 text-xs text-slate-800"
                     >
                       <input
+                        id={`skill-${skill.id}-name`}
                         value={skill.name}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("skills")}
+                        onChange={(e) => {
+                          bumpRevision("skills")
                           setSkills((prev) =>
                             prev.map((s) =>
                               s.id === skill.id
@@ -819,8 +984,8 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : s
                             )
                           )
-                        }
-                        aria-label={`Edit skill ${skill.name}`}
+                        }}
+                        aria-label={`Edit skill ${skill.name || "entry"}`}
                         style={{
                           width: `${Math.max(skill.name.length + 1, 4)}ch`,
                         }}
@@ -833,13 +998,15 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       ) : null}
                       <button
                         type="button"
-                        onClick={() =>
+                        disabled={isSectionSaving("skills")}
+                        onClick={() => {
+                          bumpRevision("skills")
                           setSkills((prev) =>
                             prev.filter((s) => s.id !== skill.id)
                           )
-                        }
-                        aria-label={`Remove ${skill.name}`}
-                        className="cursor-pointer rounded-full p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                        }}
+                        aria-label={`Remove ${skill.name || "skill"}`}
+                        className="cursor-pointer rounded-full p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 disabled:opacity-50"
                       >
                         <HugeiconsIcon icon={Cancel01Icon} size={11} />
                       </button>
@@ -857,10 +1024,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   size="sm"
                   onClick={handleSaveSkills}
-                  disabled={isPending && savingSection === "skills"}
+                  disabled={isSectionSaving("skills")}
                   className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                 >
-                  {isPending && savingSection === "skills" ? (
+                  {isSectionSaving("skills") ? (
                     <Spinner className="size-3.5" />
                   ) : null}
                   Save Skills
@@ -895,7 +1062,9 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() =>
+                  disabled={isSectionSaving("experience")}
+                  onClick={() => {
+                    bumpRevision("experience")
                     setWorkExperiences((prev) => [
                       ...prev,
                       {
@@ -909,7 +1078,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                         sort_order: prev.length,
                       },
                     ])
-                  }
+                  }}
                   className="h-8 rounded-lg border-slate-200 text-xs"
                 >
                   <HugeiconsIcon icon={PlusSignIcon} size={13} />
@@ -938,11 +1107,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={() =>
+                      disabled={isSectionSaving("experience")}
+                      onClick={() => {
+                        bumpRevision("experience")
                         setWorkExperiences((prev) =>
                           prev.filter((w) => w.id !== exp.id)
                         )
-                      }
+                      }}
                       className="h-7 gap-1 px-2 text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                     >
                       <HugeiconsIcon icon={Delete02Icon} size={13} />
@@ -952,10 +1123,15 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
 
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Field>
-                      <FieldLabel>Job Title</FieldLabel>
+                      <FieldLabel htmlFor={`exp-${exp.id}-title`}>
+                        Job Title
+                      </FieldLabel>
                       <Input
+                        id={`exp-${exp.id}-title`}
                         value={exp.title}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("experience")}
+                        onChange={(e) => {
+                          bumpRevision("experience")
                           setWorkExperiences((prev) =>
                             prev.map((w) =>
                               w.id === exp.id
@@ -963,17 +1139,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : w
                             )
                           )
-                        }
+                        }}
                         placeholder="Software Engineer"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Company Name</FieldLabel>
+                      <FieldLabel htmlFor={`exp-${exp.id}-company`}>
+                        Company Name
+                      </FieldLabel>
                       <Input
+                        id={`exp-${exp.id}-company`}
                         value={exp.company}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("experience")}
+                        onChange={(e) => {
+                          bumpRevision("experience")
                           setWorkExperiences((prev) =>
                             prev.map((w) =>
                               w.id === exp.id
@@ -981,17 +1162,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : w
                             )
                           )
-                        }
+                        }}
                         placeholder="Acme Corp"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Start Date</FieldLabel>
+                      <FieldLabel htmlFor={`exp-${exp.id}-start`}>
+                        Start Date
+                      </FieldLabel>
                       <Input
+                        id={`exp-${exp.id}-start`}
                         value={exp.start_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("experience")}
+                        onChange={(e) => {
+                          bumpRevision("experience")
                           setWorkExperiences((prev) =>
                             prev.map((w) =>
                               w.id === exp.id
@@ -999,18 +1185,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : w
                             )
                           )
-                        }
+                        }}
                         placeholder="Jan 2022"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>End Date</FieldLabel>
+                      <FieldLabel htmlFor={`exp-${exp.id}-end`}>
+                        End Date
+                      </FieldLabel>
                       <Input
+                        id={`exp-${exp.id}-end`}
                         value={exp.is_current ? "Present" : exp.end_date}
-                        disabled={exp.is_current}
-                        onChange={(e) =>
+                        disabled={exp.is_current || isSectionSaving("experience")}
+                        onChange={(e) => {
+                          bumpRevision("experience")
                           setWorkExperiences((prev) =>
                             prev.map((w) =>
                               w.id === exp.id
@@ -1018,17 +1208,23 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : w
                             )
                           )
-                        }
+                        }}
                         placeholder="Dec 2024"
                         className="h-8 bg-white disabled:bg-slate-100"
                       />
                     </Field>
                   </div>
 
-                  <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-700">
+                  <label
+                    htmlFor={`exp-${exp.id}-current`}
+                    className="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-700"
+                  >
                     <Checkbox
+                      id={`exp-${exp.id}-current`}
                       checked={exp.is_current}
-                      onCheckedChange={(checked) =>
+                      disabled={isSectionSaving("experience")}
+                      onCheckedChange={(checked) => {
+                        bumpRevision("experience")
                         setWorkExperiences((prev) =>
                           prev.map((w) =>
                             w.id === exp.id
@@ -1040,7 +1236,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                               : w
                           )
                         )
-                      }
+                      }}
                     />
                     <span>I currently work here</span>
                   </label>
@@ -1052,7 +1248,9 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       </span>
                       <button
                         type="button"
-                        onClick={() =>
+                        disabled={isSectionSaving("experience")}
+                        onClick={() => {
+                          bumpRevision("experience")
                           setWorkExperiences((prev) =>
                             prev.map((w) =>
                               w.id === exp.id
@@ -1066,8 +1264,8 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : w
                             )
                           )
-                        }
-                        className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-[#168BFF] hover:underline"
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-[#168BFF] hover:underline disabled:opacity-50"
                       >
                         <HugeiconsIcon icon={PlusSignIcon} size={11} />
                         Add bullet point
@@ -1081,9 +1279,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       >
                         <span className="mt-2 text-xs text-slate-400">•</span>
                         <Textarea
+                          id={`exp-${exp.id}-bullet-${bIdx}`}
+                          aria-label={`Experience ${idx + 1} bullet ${bIdx + 1}`}
                           value={bullet}
                           rows={1}
+                          disabled={isSectionSaving("experience")}
                           onChange={(e) => {
+                            bumpRevision("experience")
                             const next = [...exp.responsibilities]
                             next[bIdx] = e.target.value
                             setWorkExperiences((prev) =>
@@ -1102,7 +1304,9 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                           variant="ghost"
                           size="icon-sm"
                           aria-label="Remove bullet"
+                          disabled={isSectionSaving("experience")}
                           onClick={() => {
+                            bumpRevision("experience")
                             const next = exp.responsibilities.filter(
                               (_, i) => i !== bIdx
                             )
@@ -1133,10 +1337,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   size="sm"
                   onClick={handleSaveWorkExperiences}
-                  disabled={isPending && savingSection === "experience"}
+                  disabled={isSectionSaving("experience")}
                   className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                 >
-                  {isPending && savingSection === "experience" ? (
+                  {isSectionSaving("experience") ? (
                     <Spinner className="size-3.5" />
                   ) : null}
                   Save Work Experience
@@ -1171,7 +1375,9 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() =>
+                  disabled={isSectionSaving("education")}
+                  onClick={() => {
+                    bumpRevision("education")
                     setEducations((prev) => [
                       ...prev,
                       {
@@ -1185,7 +1391,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                         sort_order: prev.length,
                       },
                     ])
-                  }
+                  }}
                   className="h-8 rounded-lg border-slate-200 text-xs"
                 >
                   <HugeiconsIcon icon={PlusSignIcon} size={13} />
@@ -1213,11 +1419,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={() =>
+                      disabled={isSectionSaving("education")}
+                      onClick={() => {
+                        bumpRevision("education")
                         setEducations((prev) =>
                           prev.filter((e) => e.id !== edu.id)
                         )
-                      }
+                      }}
                       className="h-7 gap-1 px-2 text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                     >
                       <HugeiconsIcon icon={Delete02Icon} size={13} />
@@ -1227,10 +1435,15 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
 
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Field className="sm:col-span-2">
-                      <FieldLabel>Institution</FieldLabel>
+                      <FieldLabel htmlFor={`edu-${edu.id}-institution`}>
+                        Institution
+                      </FieldLabel>
                       <Input
+                        id={`edu-${edu.id}-institution`}
                         value={edu.institution}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("education")}
+                        onChange={(e) => {
+                          bumpRevision("education")
                           setEducations((prev) =>
                             prev.map((item) =>
                               item.id === edu.id
@@ -1238,17 +1451,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="University of California, Berkeley"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Degree</FieldLabel>
+                      <FieldLabel htmlFor={`edu-${edu.id}-degree`}>
+                        Degree
+                      </FieldLabel>
                       <Input
+                        id={`edu-${edu.id}-degree`}
                         value={edu.degree}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("education")}
+                        onChange={(e) => {
+                          bumpRevision("education")
                           setEducations((prev) =>
                             prev.map((item) =>
                               item.id === edu.id
@@ -1256,17 +1474,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="Bachelor of Science"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Field of Study</FieldLabel>
+                      <FieldLabel htmlFor={`edu-${edu.id}-field`}>
+                        Field of Study
+                      </FieldLabel>
                       <Input
+                        id={`edu-${edu.id}-field`}
                         value={edu.field_of_study}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("education")}
+                        onChange={(e) => {
+                          bumpRevision("education")
                           setEducations((prev) =>
                             prev.map((item) =>
                               item.id === edu.id
@@ -1274,17 +1497,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="Computer Science"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Start Date</FieldLabel>
+                      <FieldLabel htmlFor={`edu-${edu.id}-start`}>
+                        Start Date
+                      </FieldLabel>
                       <Input
+                        id={`edu-${edu.id}-start`}
                         value={edu.start_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("education")}
+                        onChange={(e) => {
+                          bumpRevision("education")
                           setEducations((prev) =>
                             prev.map((item) =>
                               item.id === edu.id
@@ -1292,17 +1520,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="2018"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>End Date</FieldLabel>
+                      <FieldLabel htmlFor={`edu-${edu.id}-end`}>
+                        End Date
+                      </FieldLabel>
                       <Input
+                        id={`edu-${edu.id}-end`}
                         value={edu.end_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("education")}
+                        onChange={(e) => {
+                          bumpRevision("education")
                           setEducations((prev) =>
                             prev.map((item) =>
                               item.id === edu.id
@@ -1310,18 +1543,23 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="2022"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field className="sm:col-span-2">
-                      <FieldLabel>Description / Honors / GPA</FieldLabel>
+                      <FieldLabel htmlFor={`edu-${edu.id}-description`}>
+                        Description / Honors / GPA
+                      </FieldLabel>
                       <Textarea
+                        id={`edu-${edu.id}-description`}
                         value={edu.description}
                         rows={2}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("education")}
+                        onChange={(e) => {
+                          bumpRevision("education")
                           setEducations((prev) =>
                             prev.map((item) =>
                               item.id === edu.id
@@ -1329,7 +1567,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="GPA: 3.9/4.0, Dean's List, Relevant coursework..."
                         className="min-h-14 resize-y bg-white p-2 text-xs"
                       />
@@ -1343,10 +1581,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   size="sm"
                   onClick={handleSaveEducations}
-                  disabled={isPending && savingSection === "education"}
+                  disabled={isSectionSaving("education")}
                   className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                 >
-                  {isPending && savingSection === "education" ? (
+                  {isSectionSaving("education") ? (
                     <Spinner className="size-3.5" />
                   ) : null}
                   Save Education
@@ -1380,9 +1618,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={isSectionSaving("projects")}
                   onClick={() => {
+                    bumpRevision("projects")
                     const id = makeTempId("proj")
-                    setProjectTechDrafts((prev) => ({ ...prev, [id]: "" }))
                     setProjects((prev) => [
                       ...prev,
                       {
@@ -1424,11 +1663,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={() =>
+                      disabled={isSectionSaving("projects")}
+                      onClick={() => {
+                        bumpRevision("projects")
                         setProjects((prev) =>
                           prev.filter((p) => p.id !== proj.id)
                         )
-                      }
+                      }}
                       className="h-7 gap-1 px-2 text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                     >
                       <HugeiconsIcon icon={Delete02Icon} size={13} />
@@ -1438,10 +1679,15 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
 
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Field>
-                      <FieldLabel>Project Name</FieldLabel>
+                      <FieldLabel htmlFor={`proj-${proj.id}-name`}>
+                        Project Name
+                      </FieldLabel>
                       <Input
+                        id={`proj-${proj.id}-name`}
                         value={proj.name}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("projects")}
+                        onChange={(e) => {
+                          bumpRevision("projects")
                           setProjects((prev) =>
                             prev.map((item) =>
                               item.id === proj.id
@@ -1449,17 +1695,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="NextDesk Workspace"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Project URL</FieldLabel>
+                      <FieldLabel htmlFor={`proj-${proj.id}-url`}>
+                        Project URL
+                      </FieldLabel>
                       <Input
+                        id={`proj-${proj.id}-url`}
                         value={proj.url}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("projects")}
+                        onChange={(e) => {
+                          bumpRevision("projects")
                           setProjects((prev) =>
                             prev.map((item) =>
                               item.id === proj.id
@@ -1467,17 +1718,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="https://github.com/..."
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Start Date</FieldLabel>
+                      <FieldLabel htmlFor={`proj-${proj.id}-start`}>
+                        Start Date
+                      </FieldLabel>
                       <Input
+                        id={`proj-${proj.id}-start`}
                         value={proj.start_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("projects")}
+                        onChange={(e) => {
+                          bumpRevision("projects")
                           setProjects((prev) =>
                             prev.map((item) =>
                               item.id === proj.id
@@ -1485,17 +1741,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="Jan 2025"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>End Date</FieldLabel>
+                      <FieldLabel htmlFor={`proj-${proj.id}-end`}>
+                        End Date
+                      </FieldLabel>
                       <Input
+                        id={`proj-${proj.id}-end`}
                         value={proj.end_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("projects")}
+                        onChange={(e) => {
+                          bumpRevision("projects")
                           setProjects((prev) =>
                             prev.map((item) =>
                               item.id === proj.id
@@ -1503,36 +1764,50 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="Present"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field className="sm:col-span-2">
-                      <FieldLabel>Technologies (comma-separated)</FieldLabel>
+                      <FieldLabel htmlFor={`proj-${proj.id}-technologies`}>
+                        Technologies (comma-separated)
+                      </FieldLabel>
                       <Input
+                        id={`proj-${proj.id}-technologies`}
                         value={
-                          projectTechDrafts[proj.id] ??
-                          proj.technologies.join(", ")
+                          Object.prototype.hasOwnProperty.call(
+                            projectTechDrafts,
+                            proj.id
+                          )
+                            ? projectTechDrafts[proj.id]
+                            : proj.technologies.join(", ")
                         }
-                        onChange={(e) =>
+                        disabled={isSectionSaving("projects")}
+                        onChange={(e) => {
+                          bumpRevision("projects")
                           setProjectTechDrafts((prev) => ({
                             ...prev,
                             [proj.id]: e.target.value,
                           }))
-                        }
+                        }}
                         placeholder="Next.js, TypeScript, Supabase, Gemini"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field className="sm:col-span-2">
-                      <FieldLabel>Description</FieldLabel>
+                      <FieldLabel htmlFor={`proj-${proj.id}-description`}>
+                        Description
+                      </FieldLabel>
                       <Textarea
+                        id={`proj-${proj.id}-description`}
                         value={proj.description}
                         rows={2}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("projects")}
+                        onChange={(e) => {
+                          bumpRevision("projects")
                           setProjects((prev) =>
                             prev.map((item) =>
                               item.id === proj.id
@@ -1540,7 +1815,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="Describe the project goals, architecture, and outcomes..."
                         className="min-h-14 resize-y bg-white p-2 text-xs"
                       />
@@ -1554,10 +1829,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   size="sm"
                   onClick={handleSaveProjects}
-                  disabled={isPending && savingSection === "projects"}
+                  disabled={isSectionSaving("projects")}
                   className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                 >
-                  {isPending && savingSection === "projects" ? (
+                  {isSectionSaving("projects") ? (
                     <Spinner className="size-3.5" />
                   ) : null}
                   Save Projects
@@ -1591,7 +1866,9 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() =>
+                  disabled={isSectionSaving("certifications")}
+                  onClick={() => {
+                    bumpRevision("certifications")
                     setCertifications((prev) => [
                       ...prev,
                       {
@@ -1604,7 +1881,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                         sort_order: prev.length,
                       },
                     ])
-                  }
+                  }}
                   className="h-8 rounded-lg border-slate-200 text-xs"
                 >
                   <HugeiconsIcon icon={PlusSignIcon} size={13} />
@@ -1632,11 +1909,13 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={() =>
+                      disabled={isSectionSaving("certifications")}
+                      onClick={() => {
+                        bumpRevision("certifications")
                         setCertifications((prev) =>
                           prev.filter((c) => c.id !== cert.id)
                         )
-                      }
+                      }}
                       className="h-7 gap-1 px-2 text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                     >
                       <HugeiconsIcon icon={Delete02Icon} size={13} />
@@ -1646,10 +1925,15 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
 
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Field>
-                      <FieldLabel>Certification Name</FieldLabel>
+                      <FieldLabel htmlFor={`cert-${cert.id}-name`}>
+                        Certification Name
+                      </FieldLabel>
                       <Input
+                        id={`cert-${cert.id}-name`}
                         value={cert.name}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("certifications")}
+                        onChange={(e) => {
+                          bumpRevision("certifications")
                           setCertifications((prev) =>
                             prev.map((item) =>
                               item.id === cert.id
@@ -1657,17 +1941,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="AWS Certified Solutions Architect"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Issuer</FieldLabel>
+                      <FieldLabel htmlFor={`cert-${cert.id}-issuer`}>
+                        Issuer
+                      </FieldLabel>
                       <Input
+                        id={`cert-${cert.id}-issuer`}
                         value={cert.issuer}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("certifications")}
+                        onChange={(e) => {
+                          bumpRevision("certifications")
                           setCertifications((prev) =>
                             prev.map((item) =>
                               item.id === cert.id
@@ -1675,17 +1964,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="Amazon Web Services"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Issue Date</FieldLabel>
+                      <FieldLabel htmlFor={`cert-${cert.id}-issue-date`}>
+                        Issue Date
+                      </FieldLabel>
                       <Input
+                        id={`cert-${cert.id}-issue-date`}
                         value={cert.issue_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("certifications")}
+                        onChange={(e) => {
+                          bumpRevision("certifications")
                           setCertifications((prev) =>
                             prev.map((item) =>
                               item.id === cert.id
@@ -1693,17 +1987,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="May 2024"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field>
-                      <FieldLabel>Expiry Date</FieldLabel>
+                      <FieldLabel htmlFor={`cert-${cert.id}-expiry-date`}>
+                        Expiry Date
+                      </FieldLabel>
                       <Input
+                        id={`cert-${cert.id}-expiry-date`}
                         value={cert.expiry_date}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("certifications")}
+                        onChange={(e) => {
+                          bumpRevision("certifications")
                           setCertifications((prev) =>
                             prev.map((item) =>
                               item.id === cert.id
@@ -1711,17 +2010,22 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="May 2027 (or leave blank)"
                         className="h-8 bg-white"
                       />
                     </Field>
 
                     <Field className="sm:col-span-2">
-                      <FieldLabel>Credential URL</FieldLabel>
+                      <FieldLabel htmlFor={`cert-${cert.id}-credential-url`}>
+                        Credential URL
+                      </FieldLabel>
                       <Input
+                        id={`cert-${cert.id}-credential-url`}
                         value={cert.credential_url}
-                        onChange={(e) =>
+                        disabled={isSectionSaving("certifications")}
+                        onChange={(e) => {
+                          bumpRevision("certifications")
                           setCertifications((prev) =>
                             prev.map((item) =>
                               item.id === cert.id
@@ -1729,7 +2033,7 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                                 : item
                             )
                           )
-                        }
+                        }}
                         placeholder="https://www.credly.com/badges/..."
                         className="h-8 bg-white"
                       />
@@ -1743,10 +2047,10 @@ export function ProfileForm({ initialData }: ProfileFormProps) {
                   type="button"
                   size="sm"
                   onClick={handleSaveCertifications}
-                  disabled={isPending && savingSection === "certifications"}
+                  disabled={isSectionSaving("certifications")}
                   className="h-8 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
                 >
-                  {isPending && savingSection === "certifications" ? (
+                  {isSectionSaving("certifications") ? (
                     <Spinner className="size-3.5" />
                   ) : null}
                   Save Certifications

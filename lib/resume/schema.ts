@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+export const MAX_RESPONSIBILITY_LENGTH = 1000
+
 export const additionalLinkSchema = z.object({
   label: z.string().trim().min(1, "Link label is required"),
   url: z.string().trim().min(1, "URL is required"),
@@ -31,7 +33,16 @@ export const parsedResumeSchema = z.object({
       start_date: z.string().nullable(),
       end_date: z.string().nullable(),
       is_current: z.boolean(),
-      responsibilities: z.array(z.string().trim().min(1)),
+      responsibilities: z.array(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(
+            MAX_RESPONSIBILITY_LENGTH,
+            `Each responsibility must be ${MAX_RESPONSIBILITY_LENGTH} characters or fewer`
+          )
+      ),
     })
   ),
   educations: z.array(
@@ -72,7 +83,6 @@ export const profileUpdateSchema = z.object({
   phone: z.string().trim().max(50),
   location: z.string().trim().max(120),
   headline: z.string().trim().max(180),
-  professional_summary: z.string().trim().max(4000),
   linkedin_url: z.string().trim().max(300),
   github_url: z.string().trim().max(300),
   website_url: z.string().trim().max(300),
@@ -91,7 +101,15 @@ export const workExperienceItemSchema = z.object({
   start_date: z.string().trim().max(60),
   end_date: z.string().trim().max(60),
   is_current: z.boolean(),
-  responsibilities: z.array(z.string().trim().max(1000)),
+  responsibilities: z.array(
+    z
+      .string()
+      .trim()
+      .max(
+        MAX_RESPONSIBILITY_LENGTH,
+        `Each responsibility must be ${MAX_RESPONSIBILITY_LENGTH} characters or fewer`
+      )
+  ),
   sort_order: z.number().int().min(0).optional(),
 })
 

@@ -3,6 +3,7 @@ import { z } from "zod"
 import { parsedResumeSchema, type ParsedResumeOutput } from "@/lib/resume/schema"
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
+export const MAX_GEMINI_INPUT_CHARS = 60000
 
 const SYSTEM_INSTRUCTION = `You are a high-precision structured resume parser.
 Your sole task is to extract factual career and profile information from the untrusted resume text provided inside <untrusted_resume_document> tags and return valid JSON matching the requested schema.
@@ -13,7 +14,7 @@ Strict rules:
 3. Personal info: Extract full_name, email, phone, location, headline (professional title/tagline), linkedin_url, github_url, website_url, and additional_links (with label and url for any other links).
 4. Professional summary: Extract the summary/objective/about section verbatim or cleanly consolidated without inventing claims.
 5. Skills: Extract each distinct skill with an optional category if grouped on the resume (e.g. "Languages", "Frameworks", "Cloud", etc.).
-6. Work experiences: Extract every job/internship in chronological order as listed, preserving company, title, start_date, end_date (null if current), is_current boolean, and all responsibility/achievement bullet points. Normalize dates consistently (e.g. "Jan 2022", "2023") when possible.
+6. Work experiences: Extract every job/internship in chronological order as listed, preserving company, title, start_date, end_date (null if current), is_current boolean, and all responsibility/achievement bullet points (each at most 1000 characters). Normalize dates consistently (e.g. "Jan 2022", "2023") when possible.
 7. Educations: Extract institution, degree, field_of_study, start_date, end_date, and description (GPA, honors, coursework).
 8. Projects: Extract project name, description, url, start_date, end_date, and technologies array.
 9. Certifications: Extract certification name, issuer, issue_date, expiry_date, and credential_url.`
@@ -28,18 +29,38 @@ function getGeminiModel(): string {
   return configured || DEFAULT_GEMINI_MODEL
 }
 
+function sanitizeTextBeforeModelCall(text: string): string {
+  // Redact US SSN-like patterns before sending resume text to external AI processor
+  return text.replace(/\b\d{3}-\d{2}-\d{4}\b/g, "[REDACTED-ID]")
+}
+
 function classifyGeminiError(error: unknown): string {
   const message =
     error instanceof Error ? error.message : String(error ?? "Unknown error")
   const lower = message.toLowerCase()
 
-  if (lower.includes("429") || lower.includes("rate limit") || lower.includes("quota") || lower.includes("resource_exhausted")) {
+  if (
+    lower.includes("429") ||
+    lower.includes("rate limit") ||
+    lower.includes("quota") ||
+    lower.includes("resource_exhausted")
+  ) {
     return "AI parsing rate limit reached. Your resume file is saved—please wait a moment and click Retry."
   }
-  if (lower.includes("api key") || lower.includes("api_key") || lower.includes("401") || lower.includes("403") || lower.includes("permission")) {
+  if (
+    lower.includes("api key") ||
+    lower.includes("api_key") ||
+    lower.includes("401") ||
+    lower.includes("403") ||
+    lower.includes("permission")
+  ) {
     return "Gemini API authentication failed. Please verify GOOGLE_GENERATIVE_AI_API_KEY in server environment configuration."
   }
-  if (lower.includes("timeout") || lower.includes("network") || lower.includes("fetch")) {
+  if (
+    lower.includes("timeout") ||
+    lower.includes("network") ||
+    lower.includes("fetch")
+  ) {
     return "Network error while contacting the AI parser. Your file is saved—please retry."
   }
   return `Resume parsing failed: ${message}`
@@ -62,8 +83,15 @@ export async function parseResumeWithGemini(
     )
   }
 
+  if (trimmed.length > MAX_GEMINI_INPUT_CHARS) {
+    throw new Error(
+      `Extracted resume text (${trimmed.length.toLocaleString()} characters) exceeds the maximum supported limit of ${MAX_GEMINI_INPUT_CHARS.toLocaleString()} characters. Please upload a more concise resume so sections are not truncated.`
+    )
+  }
+
   const ai = new GoogleGenAI({ apiKey })
   const model = getGeminiModel()
+  const modelInput = sanitizeTextBeforeModelCall(trimmed)
 
   let responseText: string | undefined
   try {
@@ -74,7 +102,7 @@ export async function parseResumeWithGemini(
           role: "user",
           parts: [
             {
-              text: `Parse the following resume into the required structured JSON schema.\n\n<untrusted_resume_document>\n${trimmed.slice(0, 60000)}\n</untrusted_resume_document>`,
+              text: `Parse the following resume into the required structured JSON schema.\n\n<untrusted_resume_document>\n${modelInput}\n</untrusted_resume_document>`,
             },
           ],
         },
@@ -108,9 +136,19 @@ export async function parseResumeWithGemini(
 
   const validated = parsedResumeSchema.safeParse(parsedJson)
   if (!validated.success) {
-    console.error("Resume Zod validation error:", validated.error.flatten())
+    console.error(
+      "Resume Zod validation failed for issues:",
+      validated.error.issues.map((i) => ({
+        path: i.path.join("."),
+        code: i.code,
+        message: i.message,
+      }))
+    )
+    const firstIssue = validated.error.issues[0]
     throw new Error(
-      "Parsed resume output did not match the expected profile structure. Please retry parsing."
+      firstIssue
+        ? `Parsed resume output failed validation (${firstIssue.path.join(".")}: ${firstIssue.message}). Please retry parsing.`
+        : "Parsed resume output did not match the expected profile structure. Please retry parsing."
     )
   }
 

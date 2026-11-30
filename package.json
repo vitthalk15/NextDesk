@@ -2,6 +2,9 @@
   "name": "nextdesk",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -21,6 +24,7 @@
     "cn": "^0.5.2",
     "date-fns": "^4.4.0",
     "embla-carousel-react": "^8.6.0",
+    "htmlparser2": "^12.0.0",
     "input-otp": "^1.5.0",
     "mammoth": "^1.13.0",
     "next": "16.4.6",

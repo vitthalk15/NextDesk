@@ -9,6 +9,12 @@ interface OnboardingProviderProps {
   needsOnboarding: boolean
   userEmail: string
   userName?: string
+  statusError?: string | null
+  initialActivePendingResume?: {
+    id: string
+    fileName: string
+    leaseExpiresAt: string
+  } | null
   initialFailedResume?: {
     id: string
     fileName: string
@@ -21,13 +27,15 @@ export function OnboardingProvider({
   needsOnboarding,
   userEmail,
   userName,
+  statusError = null,
+  initialActivePendingResume = null,
   initialFailedResume = null,
   children,
 }: OnboardingProviderProps) {
   const router = useRouter()
   const [completedLocally, setCompletedLocally] = useState(false)
 
-  const showOnboarding = needsOnboarding && !completedLocally
+  const showOnboarding = Boolean(statusError) || (needsOnboarding && !completedLocally)
 
   function handleOnboardingComplete() {
     setCompletedLocally(true)
@@ -53,6 +61,8 @@ export function OnboardingProvider({
           open={true}
           userEmail={userEmail}
           userName={userName}
+          statusError={statusError}
+          initialActivePendingResume={initialActivePendingResume}
           initialFailedResume={initialFailedResume}
           onComplete={handleOnboardingComplete}
         />

@@ -1,15 +1,17 @@
 "use client"
 
-import { useState, useTransition } from "react"
+import { useState } from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { format } from "date-fns"
 import { HugeiconsIcon } from "@hugeicons/react"
 import {
+  Alert02Icon,
   CheckmarkCircle02Icon,
   Delete02Icon,
   Download01Icon,
   File02Icon,
+  Link01Icon,
   PlusSignIcon,
   RefreshIcon,
   SparklesIcon,
@@ -55,6 +57,8 @@ import type { ResumeRecord } from "@/lib/profile/types"
 
 interface ResumeListProps {
   resumes: ResumeRecord[]
+  pendingDeletions?: ResumeRecord[]
+  activeResumeId?: string | null
 }
 
 function formatFileSize(bytes: number): string {
@@ -70,36 +74,93 @@ function getFileTypeLabel(mimeType: string, fileName: string): string {
   return "DOCX"
 }
 
-export function ResumeList({ resumes }: ResumeListProps) {
+export function ResumeList({
+  resumes,
+  pendingDeletions = [],
+  activeResumeId = null,
+}: ResumeListProps) {
   const router = useRouter()
   const [showUpload, setShowUpload] = useState(resumes.length === 0)
-  const [pendingKey, setPendingKey] = useState<string | null>(null)
+  const [pendingActions, setPendingActions] = useState<Record<string, boolean>>(
+    {}
+  )
+  const [readyDownloads, setReadyDownloads] = useState<
+    Record<string, { url: string; fileName: string }>
+  >({})
+  const [actionError, setActionError] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ResumeRecord | null>(null)
-  const [isPending, startTransition] = useTransition()
 
-  function handleDownload(resume: ResumeRecord) {
-    setPendingKey(`download-${resume.id}`)
-    startTransition(async () => {
-      const res = await getResumeDownloadUrl(resume.id)
-      setPendingKey(null)
-      if (!res.success || !res.data?.url) {
-        toast.add({
-          type: "error",
-          title: "Download unavailable",
-          description: res.error ?? "Could not generate signed URL.",
-        })
-        return
-      }
-      window.open(res.data.url, "_blank", "noopener,noreferrer")
+  function setActionPending(key: string, value: boolean) {
+    setPendingActions((prev) => {
+      if (value) return { ...prev, [key]: true }
+      const next = { ...prev }
+      delete next[key]
+      return next
     })
   }
 
-  function handleRetry(resume: ResumeRecord) {
-    setPendingKey(`retry-${resume.id}`)
-    startTransition(async () => {
+  function isRowBusy(resumeId: string): boolean {
+    return (
+      Boolean(pendingActions[`download:${resumeId}`]) ||
+      Boolean(pendingActions[`retry:${resumeId}`]) ||
+      Boolean(pendingActions[`primary:${resumeId}`]) ||
+      Boolean(pendingActions[`delete:${resumeId}`])
+    )
+  }
+
+  async function handleDownload(resume: ResumeRecord) {
+    const key = `download:${resume.id}`
+    if (pendingActions[key]) return
+    setActionError(null)
+    setActionPending(key, true)
+
+    try {
+      const res = await getResumeDownloadUrl(resume.id)
+      if (!res.success || !res.data?.url) {
+        const msg = res.error ?? "Could not generate signed download link."
+        setActionError(msg)
+        toast.add({
+          type: "error",
+          title: "Download unavailable",
+          description: msg,
+        })
+        return
+      }
+
+      const signedUrl = res.data.url
+      setReadyDownloads((prev) => ({
+        ...prev,
+        [resume.id]: { url: signedUrl, fileName: res.data!.fileName },
+      }))
+
+      // Attempt opening immediately, while keeping the visible signed link in the row
+      window.open(signedUrl, "_blank", "noopener,noreferrer")
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Network error while creating download link."
+      setActionError(msg)
+      toast.add({
+        type: "error",
+        title: "Download failed",
+        description: msg,
+      })
+    } finally {
+      setActionPending(key, false)
+    }
+  }
+
+  async function handleRetry(resume: ResumeRecord) {
+    const key = `retry:${resume.id}`
+    if (pendingActions[key]) return
+    setActionError(null)
+    setActionPending(key, true)
+
+    try {
       const res = await retryParseResume(resume.id)
-      setPendingKey(null)
       if (!res.success) {
+        setActionError(res.error)
         toast.add({
           type: "error",
           title: "Retry failed",
@@ -107,60 +168,113 @@ export function ResumeList({ resumes }: ResumeListProps) {
         })
         return
       }
+
       toast.add({
         type: "success",
         title: "Resume parsed",
         description: `${resume.file_name} parsed and synced to your profile.`,
       })
       router.refresh()
-    })
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Network error while retrying."
+      setActionError(msg)
+      toast.add({
+        type: "error",
+        title: "Retry failed",
+        description: msg,
+      })
+    } finally {
+      setActionPending(key, false)
+    }
   }
 
-  function handleSetPrimary(resume: ResumeRecord) {
-    setPendingKey(`primary-${resume.id}`)
-    startTransition(async () => {
+  async function handleSetPrimary(resume: ResumeRecord) {
+    const key = `primary:${resume.id}`
+    if (pendingActions[key]) return
+    setActionError(null)
+    setActionPending(key, true)
+
+    try {
       const res = await setPrimaryResume(resume.id)
-      setPendingKey(null)
       if (!res.success) {
+        const msg = res.error ?? "Could not update primary resume."
+        setActionError(msg)
         toast.add({
           type: "error",
           title: "Update failed",
-          description: res.error ?? "Could not update primary resume.",
+          description: msg,
         })
         return
       }
+
       toast.add({
         type: "success",
         title: "Primary resume updated",
         description: `${resume.file_name} is now your primary resume.`,
       })
       router.refresh()
-    })
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Network error while updating primary resume."
+      setActionError(msg)
+      toast.add({
+        type: "error",
+        title: "Update failed",
+        description: msg,
+      })
+    } finally {
+      setActionPending(key, false)
+    }
   }
 
-  function confirmDelete() {
-    if (!deleteTarget) return
-    const target = deleteTarget
-    setPendingKey(`delete-${target.id}`)
-    startTransition(async () => {
-      const res = await deleteResume(target.id)
-      setPendingKey(null)
+  async function executeDelete(resume: ResumeRecord) {
+    const key = `delete:${resume.id}`
+    if (pendingActions[key]) return
+    setActionError(null)
+    setActionPending(key, true)
+
+    try {
+      const res = await deleteResume(resume.id)
       setDeleteTarget(null)
       if (!res.success) {
+        const msg = res.error ?? "Could not delete resume."
+        setActionError(msg)
         toast.add({
           type: "error",
-          title: "Delete failed",
-          description: res.error ?? "Could not delete resume.",
+          title: "Delete incomplete",
+          description: msg,
         })
+        router.refresh()
         return
       }
+
+      setReadyDownloads((prev) => {
+        const next = { ...prev }
+        delete next[resume.id]
+        return next
+      })
       toast.add({
         type: "success",
         title: "Resume deleted",
-        description: `${target.file_name} was deleted from Supabase Storage.`,
+        description: `${resume.file_name} was deleted from Supabase Storage.`,
       })
       router.refresh()
-    })
+    } catch (err) {
+      setDeleteTarget(null)
+      const msg =
+        err instanceof Error ? err.message : "Network error while deleting."
+      setActionError(msg)
+      toast.add({
+        type: "error",
+        title: "Delete failed",
+        description: msg,
+      })
+    } finally {
+      setActionPending(key, false)
+    }
   }
 
   return (
@@ -204,6 +318,71 @@ export function ResumeList({ resumes }: ResumeListProps) {
         </div>
       </div>
 
+      {/* Inline Action Error Banner */}
+      {actionError ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50/80 p-3.5 text-xs text-red-800"
+        >
+          <HugeiconsIcon
+            icon={Alert02Icon}
+            size={16}
+            className="mt-0.5 shrink-0 text-red-600"
+          />
+          <p className="leading-relaxed">{actionError}</p>
+        </div>
+      ) : null}
+
+      {/* Pending Recoverable Deletions Banner */}
+      {pendingDeletions.length > 0 ? (
+        <Card className="border-amber-200 bg-amber-50/60 shadow-none">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-2 font-sans text-xs font-semibold text-amber-900">
+              <HugeiconsIcon
+                icon={Alert02Icon}
+                size={15}
+                className="text-amber-600"
+              />
+              Pending Resume Cleanup
+            </CardTitle>
+            <CardDescription className="text-xs text-amber-800">
+              The resume below was removed from your active list, but file
+              cleanup did not finish. Retry to complete deletion.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {pendingDeletions.map((item) => {
+              const deleting = Boolean(pendingActions[`delete:${item.id}`])
+              return (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs"
+                >
+                  <span className="truncate font-medium text-slate-800">
+                    {item.file_name}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={deleting}
+                    onClick={() => void executeDelete(item)}
+                    className="h-7 shrink-0 border-amber-300 text-xs text-amber-900 hover:bg-amber-50"
+                  >
+                    {deleting ? (
+                      <Spinner className="size-3" />
+                    ) : (
+                      <HugeiconsIcon icon={RefreshIcon} size={12} />
+                    )}
+                    Retry Delete
+                  </Button>
+                </div>
+              )
+            })}
+          </CardContent>
+        </Card>
+      ) : null}
+
       {/* Optional Upload Additional Resume Zone */}
       {showUpload ? (
         <Card className="border-slate-200/90 shadow-none">
@@ -245,7 +424,8 @@ export function ResumeList({ resumes }: ResumeListProps) {
           </CardTitle>
           <CardDescription>
             Download privately via signed URLs, retry parsing, or manage your
-            primary resume.
+            primary resume. Deleting a resume removes the uploaded file while
+            preserving your edited profile.
           </CardDescription>
         </CardHeader>
 
@@ -276,16 +456,26 @@ export function ResumeList({ resumes }: ResumeListProps) {
               </TableHeader>
               <TableBody>
                 {resumes.map((resume) => {
-                  const isDownloading =
-                    isPending && pendingKey === `download-${resume.id}`
-                  const isRetrying =
-                    isPending && pendingKey === `retry-${resume.id}`
-                  const isSettingPrimary =
-                    isPending && pendingKey === `primary-${resume.id}`
-                  const isDeleting =
-                    isPending && pendingKey === `delete-${resume.id}`
-                  const busy =
-                    isDownloading || isRetrying || isSettingPrimary || isDeleting
+                  const isDownloading = Boolean(
+                    pendingActions[`download:${resume.id}`]
+                  )
+                  const isRetrying = Boolean(
+                    pendingActions[`retry:${resume.id}`]
+                  )
+                  const isSettingPrimary = Boolean(
+                    pendingActions[`primary:${resume.id}`]
+                  )
+                  const isDeleting = Boolean(
+                    pendingActions[`delete:${resume.id}`]
+                  )
+                  const rowBusy = isRowBusy(resume.id)
+
+                  const isConsistentPrimary =
+                    resume.is_primary &&
+                    resume.parse_status === "parsed" &&
+                    (!activeResumeId || activeResumeId === resume.id)
+
+                  const readyDownload = readyDownloads[resume.id]
 
                   return (
                     <TableRow key={resume.id}>
@@ -294,7 +484,7 @@ export function ResumeList({ resumes }: ResumeListProps) {
                           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-[#168BFF]">
                             <HugeiconsIcon icon={File02Icon} size={15} />
                           </div>
-                          <div className="min-w-0">
+                          <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="max-w-[220px] truncate font-medium text-slate-900">
                                 {resume.file_name}
@@ -308,12 +498,25 @@ export function ResumeList({ resumes }: ResumeListProps) {
                                   resume.file_name
                                 )}
                               </Badge>
-                              {resume.is_primary ? (
+                              {isConsistentPrimary ? (
                                 <Badge className="bg-[#168BFF]/10 text-[10px] font-semibold text-[#168BFF]">
                                   Primary
                                 </Badge>
                               ) : null}
                             </div>
+                            {readyDownload ? (
+                              <div>
+                                <a
+                                  href={readyDownload.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#168BFF] underline underline-offset-2 hover:text-[#0f7ae5]"
+                                >
+                                  <HugeiconsIcon icon={Link01Icon} size={11} />
+                                  Open signed download link
+                                </a>
+                              </div>
+                            ) : null}
                           </div>
                         </div>
                       </TableCell>
@@ -355,8 +558,8 @@ export function ResumeList({ resumes }: ResumeListProps) {
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={busy}
-                            onClick={() => handleDownload(resume)}
+                            disabled={rowBusy}
+                            onClick={() => void handleDownload(resume)}
                             className="h-7 rounded-md border-slate-200 bg-white px-2.5 text-xs text-slate-700"
                           >
                             {isDownloading ? (
@@ -372,8 +575,8 @@ export function ResumeList({ resumes }: ResumeListProps) {
                               type="button"
                               variant="outline"
                               size="sm"
-                              disabled={busy}
-                              onClick={() => handleRetry(resume)}
+                              disabled={rowBusy}
+                              onClick={() => void handleRetry(resume)}
                               className="h-7 rounded-md border-amber-300 bg-amber-50 px-2.5 text-xs text-amber-800 hover:bg-amber-100"
                             >
                               {isRetrying ? (
@@ -383,13 +586,13 @@ export function ResumeList({ resumes }: ResumeListProps) {
                               )}
                               Retry Parse
                             </Button>
-                          ) : !resume.is_primary ? (
+                          ) : !isConsistentPrimary ? (
                             <Button
                               type="button"
                               variant="ghost"
                               size="sm"
-                              disabled={busy}
-                              onClick={() => handleSetPrimary(resume)}
+                              disabled={rowBusy}
+                              onClick={() => void handleSetPrimary(resume)}
                               className="h-7 rounded-md px-2 text-xs text-slate-600 hover:text-[#168BFF]"
                             >
                               {isSettingPrimary ? (
@@ -405,7 +608,7 @@ export function ResumeList({ resumes }: ResumeListProps) {
                             variant="ghost"
                             size="icon-sm"
                             aria-label={`Delete ${resume.file_name}`}
-                            disabled={busy}
+                            disabled={rowBusy}
                             onClick={() => setDeleteTarget(resume)}
                             className="text-slate-400 hover:bg-red-50 hover:text-red-600"
                           >
@@ -449,10 +652,18 @@ export function ResumeList({ resumes }: ResumeListProps) {
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              onClick={confirmDelete}
-              disabled={isPending}
+              onClick={() => {
+                if (deleteTarget) {
+                  void executeDelete(deleteTarget)
+                }
+              }}
+              disabled={
+                deleteTarget ? Boolean(pendingActions[`delete:${deleteTarget.id}`]) : false
+              }
             >
-              {isPending ? "Deleting..." : "Delete Resume"}
+              {deleteTarget && pendingActions[`delete:${deleteTarget.id}`]
+                ? "Deleting..."
+                : "Delete Resume"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

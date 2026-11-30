@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
+import { useRouter } from "next/navigation"
 import { HugeiconsIcon } from "@hugeicons/react"
 import {
   Alert02Icon,
@@ -34,9 +35,16 @@ interface FailedResumeState {
   error: string | null
 }
 
+interface ActivePendingResumeState {
+  id: string
+  fileName: string
+  leaseExpiresAt: string
+}
+
 interface ResumeUploadZoneProps {
   onSuccess?: (data: UploadResumeSuccessData) => void
   initialFailedResume?: FailedResumeState | null
+  initialActivePendingResume?: ActivePendingResumeState | null
   compact?: boolean
   className?: string
 }
@@ -68,27 +76,44 @@ function validateClientFile(file: File): string | null {
 export function ResumeUploadZone({
   onSuccess,
   initialFailedResume = null,
+  initialActivePendingResume = null,
   compact = false,
   className,
 }: ResumeUploadZoneProps) {
+  const router = useRouter()
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [isDragging, setIsDragging] = useState(false)
-  const [uxState, setUxState] = useState<UploadUxState>(
-    initialFailedResume ? "error" : "idle"
-  )
+  const [uxState, setUxState] = useState<UploadUxState>(() => {
+    if (initialActivePendingResume) return "parsing"
+    if (initialFailedResume) return "error"
+    return "idle"
+  })
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
-  const [progress, setProgress] = useState(0)
+  const [progress, setProgress] = useState(() =>
+    initialActivePendingResume ? 65 : 0
+  )
   const [errorMessage, setErrorMessage] = useState<string | null>(
-    initialFailedResume?.error ?? null
+    initialActivePendingResume ? null : (initialFailedResume?.error ?? null)
   )
   const [retryResumeId, setRetryResumeId] = useState<string | null>(
     initialFailedResume?.id ?? null
   )
   const [retryFileName, setRetryFileName] = useState<string | null>(
-    initialFailedResume?.fileName ?? null
+    initialActivePendingResume?.fileName ??
+      initialFailedResume?.fileName ??
+      null
   )
   const [successData, setSuccessData] =
     useState<UploadResumeSuccessData | null>(null)
+
+  // Poll cleanly while another tab/request owns an active pending parse lease
+  useEffect(() => {
+    if (!initialActivePendingResume) return
+    const interval = window.setInterval(() => {
+      router.refresh()
+    }, 3000)
+    return () => window.clearInterval(interval)
+  }, [initialActivePendingResume, router])
 
   useEffect(() => {
     if (uxState !== "uploading" && uxState !== "parsing") return
@@ -105,9 +130,9 @@ export function ResumeUploadZone({
   async function handleFileUpload(file: File) {
     const validationError = validateClientFile(file)
     if (validationError) {
+      // Preserve existing retryResumeId & retryFileName when replacement validation fails
       setErrorMessage(validationError)
       setUxState("error")
-      setRetryResumeId(null)
       toast.add({
         type: "error",
         title: "Invalid resume file",
@@ -116,6 +141,7 @@ export function ResumeUploadZone({
       return
     }
 
+    // Valid replacement accepted: clear previous retry target
     setSelectedFile(file)
     setErrorMessage(null)
     setRetryResumeId(null)
@@ -134,6 +160,14 @@ export function ResumeUploadZone({
       const result = await uploadAndParseResume(formData)
 
       if (!result.success) {
+        if (result.data?.inProgress) {
+          setUxState("parsing")
+          setRetryFileName(result.data.fileName ?? file.name)
+          setErrorMessage(null)
+          router.refresh()
+          return
+        }
+
         setUxState("error")
         setErrorMessage(result.error)
         if (result.data?.retryable && result.data.resumeId) {
@@ -190,6 +224,11 @@ export function ResumeUploadZone({
     try {
       const result = await retryParseResume(retryResumeId)
       if (!result.success) {
+        if (result.data?.inProgress) {
+          setUxState("parsing")
+          router.refresh()
+          return
+        }
         setUxState("error")
         setErrorMessage(result.error)
         toast.add({

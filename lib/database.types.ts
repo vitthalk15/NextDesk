@@ -238,12 +238,15 @@ export type Database = {
       resumes: {
         Row: {
           created_at: string
+          deleted_at: string | null
           file_name: string
           file_size: number
           id: string
           is_primary: boolean
           mime_type: string
+          parse_attempt_token: string | null
           parse_error: string | null
+          parse_lease_expires_at: string | null
           parse_status: string
           parsed_at: string | null
           parsed_data: Json
@@ -254,12 +257,15 @@ export type Database = {
         }
         Insert: {
           created_at?: string
+          deleted_at?: string | null
           file_name: string
           file_size: number
           id?: string
           is_primary?: boolean
           mime_type: string
+          parse_attempt_token?: string | null
           parse_error?: string | null
+          parse_lease_expires_at?: string | null
           parse_status?: string
           parsed_at?: string | null
           parsed_data?: Json
@@ -270,12 +276,15 @@ export type Database = {
         }
         Update: {
           created_at?: string
+          deleted_at?: string | null
           file_name?: string
           file_size?: number
           id?: string
           is_primary?: boolean
           mime_type?: string
+          parse_attempt_token?: string | null
           parse_error?: string | null
+          parse_lease_expires_at?: string | null
           parse_status?: string
           parsed_at?: string | null
           parsed_data?: Json
@@ -363,7 +372,79 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      claim_resume_parse_attempt: {
+        Args: {
+          p_attempt_token: string
+          p_lease_seconds?: number
+          p_resume_id: string
+        }
+        Returns: {
+          file_name: string
+          id: string
+          mime_type: string
+          raw_text: string
+          storage_path: string
+        }[]
+      }
+      fail_resume_parse_attempt: {
+        Args: { p_attempt_token: string; p_error: string; p_resume_id: string }
+        Returns: boolean
+      }
+      finalize_resume_deletion: {
+        Args: { p_resume_id: string }
+        Returns: boolean
+      }
+      mark_resume_for_deletion: {
+        Args: { p_resume_id: string }
+        Returns: {
+          marked: boolean
+          storage_path: string
+        }[]
+      }
+      replace_user_certifications: {
+        Args: { p_items: Json }
+        Returns: Database["public"]["Tables"]["certifications"]["Row"][]
+      }
+      replace_user_educations: {
+        Args: { p_items: Json }
+        Returns: Database["public"]["Tables"]["educations"]["Row"][]
+      }
+      replace_user_projects: {
+        Args: { p_items: Json }
+        Returns: Database["public"]["Tables"]["projects"]["Row"][]
+      }
+      replace_user_skills: {
+        Args: { p_items: Json }
+        Returns: Database["public"]["Tables"]["skills"]["Row"][]
+      }
+      replace_user_work_experiences: {
+        Args: { p_items: Json }
+        Returns: Database["public"]["Tables"]["work_experiences"]["Row"][]
+      }
+      save_parsed_resume_import: {
+        Args: {
+          p_attempt_token: string
+          p_certifications: Json
+          p_educations: Json
+          p_parsed_data: Json
+          p_profile: Json
+          p_projects: Json
+          p_raw_text: string
+          p_resume_id: string
+          p_skills: Json
+          p_work_experiences: Json
+        }
+        Returns: undefined
+      }
+      save_resume_extracted_text: {
+        Args: {
+          p_attempt_token: string
+          p_raw_text: string
+          p_resume_id: string
+        }
+        Returns: boolean
+      }
+      set_primary_resume: { Args: { p_resume_id: string }; Returns: undefined }
     }
     Enums: {
       [_ in never]: never

@@ -1,8 +1,10 @@
 import { Suspense } from "react"
 import Link from "next/link"
 import type { Metadata } from "next"
+import { redirect } from "next/navigation"
 import { HugeiconsIcon } from "@hugeicons/react"
 import {
+  Alert02Icon,
   ArrowRight01Icon,
   Briefcase01Icon,
   File02Icon,
@@ -21,10 +23,54 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { RetryRefreshButton } from "@/components/ui/retry-refresh-button"
+import type { WorkExperienceRecord } from "@/lib/profile/types"
 
 export const metadata: Metadata = {
   title: "Dashboard — NextDesk",
   description: "Your NextDesk workspace.",
+}
+
+function getDateSortScore(dateStr: string): number {
+  const trimmed = dateStr.trim()
+  if (!trimmed) return -1
+  const parsed = Date.parse(trimmed)
+  if (!Number.isNaN(parsed)) return parsed
+  const yearMatch = trimmed.match(/\b(19|20)\d{2}\b/)
+  if (yearMatch) return Date.UTC(Number(yearMatch[0]), 0, 1)
+  return -1
+}
+
+function getWorkExperienceHighlight(
+  workExperiences: WorkExperienceRecord[]
+): string {
+  if (workExperiences.length === 0) {
+    return "Add work history in Profile"
+  }
+
+  const currentRole = workExperiences.find((w) => w.is_current)
+  if (currentRole) {
+    return `Current role: ${currentRole.title}`
+  }
+
+  let bestByDate: WorkExperienceRecord | null = null
+  let bestScore = -1
+  for (const exp of workExperiences) {
+    const score = Math.max(
+      getDateSortScore(exp.end_date),
+      getDateSortScore(exp.start_date)
+    )
+    if (score > bestScore) {
+      bestScore = score
+      bestByDate = exp
+    }
+  }
+
+  if (bestByDate) {
+    return `Most recent: ${bestByDate.title}`
+  }
+
+  return `Featured role: ${workExperiences[0].title}`
 }
 
 async function DashboardOverview() {
@@ -33,16 +79,25 @@ async function DashboardOverview() {
     getResumes(),
   ])
 
-  const data = profileRes.success ? profileRes.data : null
-  const resumes = resumesRes.success && resumesRes.data ? resumesRes.data : []
-
-  if (!data) {
-    return null
+  if (profileRes.unauthorized || resumesRes.unauthorized) {
+    redirect("/sign-in?next=/dashboard")
   }
 
-  const { profile, workExperiences, educations, skills, projects } = data
-  const primaryResume = resumes.find((r) => r.is_primary) ?? resumes[0] ?? null
-  const firstName = profile.full_name.trim().split(/\s+/)[0] || "there"
+  const profileData = profileRes.success ? (profileRes.data ?? null) : null
+  const resumesPayload = resumesRes.success ? (resumesRes.data ?? null) : null
+
+  const firstName =
+    profileData?.profile.full_name.trim().split(/\s+/)[0] || "there"
+
+  const activeResumeId = profileData?.profile.active_resume_id ?? null
+  const resumes = resumesPayload?.resumes ?? []
+  const primaryResume =
+    resumes.find(
+      (r) =>
+        r.is_primary &&
+        r.parse_status === "parsed" &&
+        (!activeResumeId || activeResumeId === r.id)
+    ) ?? null
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6">
@@ -52,7 +107,7 @@ async function DashboardOverview() {
             Welcome back, {firstName}
           </h2>
           <p className="text-xs text-slate-500">
-            {profile.headline ||
+            {profileData?.profile.headline ||
               "Manage your resume and keep your career profile ready."}
           </p>
         </div>
@@ -77,105 +132,134 @@ async function DashboardOverview() {
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Card className="border-slate-200/90 shadow-none">
-          <CardHeader className="pb-2">
-            <CardDescription className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-              <HugeiconsIcon
-                icon={Briefcase01Icon}
-                size={14}
-                className="text-[#168BFF]"
-              />
-              Work Experience
-            </CardDescription>
-            <CardTitle className="font-sans text-2xl font-semibold text-slate-900">
-              {workExperiences.length}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="truncate text-xs text-slate-500">
-              {workExperiences[0]?.title
-                ? `Latest: ${workExperiences[0].title}`
-                : "Add work history in Profile"}
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card className="border-slate-200/90 shadow-none">
-          <CardHeader className="pb-2">
-            <CardDescription className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-              <HugeiconsIcon
-                icon={SparklesIcon}
-                size={14}
-                className="text-[#168BFF]"
-              />
-              Skills & Tools
-            </CardDescription>
-            <CardTitle className="font-sans text-2xl font-semibold text-slate-900">
-              {skills.length}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="truncate text-xs text-slate-500">
-              {skills.length > 0
-                ? skills
-                    .slice(0, 3)
-                    .map((s) => s.name)
-                    .join(", ")
-                : "No skills listed yet"}
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card className="border-slate-200/90 shadow-none">
-          <CardHeader className="pb-2">
-            <CardDescription className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-              <HugeiconsIcon
-                icon={Mortarboard01Icon}
-                size={14}
-                className="text-[#168BFF]"
-              />
-              Education & Projects
-            </CardDescription>
-            <CardTitle className="font-sans text-2xl font-semibold text-slate-900">
-              {educations.length + projects.length}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="text-xs text-slate-500">
-              {educations.length} education · {projects.length} projects
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Card className="border-slate-200/90 shadow-none">
-          <CardHeader>
-            <div className="flex items-center justify-between gap-2">
-              <CardTitle className="flex items-center gap-2 text-base font-normal">
+      {/* Profile KPI Cards */}
+      {profileData ? (
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Card className="border-slate-200/90 shadow-none">
+            <CardHeader className="pb-2">
+              <CardDescription className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
                 <HugeiconsIcon
-                  icon={User02Icon}
-                  size={16}
+                  icon={Briefcase01Icon}
+                  size={14}
                   className="text-[#168BFF]"
                 />
-                Profile Snapshot
+                Work Experience
+              </CardDescription>
+              <CardTitle className="font-sans text-2xl font-semibold text-slate-900">
+                {profileData.workExperiences.length}
               </CardTitle>
-              <Link
-                href="/dashboard/profile"
-                className="text-xs font-medium text-[#168BFF] hover:underline"
-              >
-                Open editor →
-              </Link>
-            </div>
-            <CardDescription>
-              {profile.professional_summary
-                ? profile.professional_summary.slice(0, 140) +
-                  (profile.professional_summary.length > 140 ? "..." : "")
-                : "Add a professional summary to introduce your background."}
-            </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <p className="truncate text-xs text-slate-500">
+                {getWorkExperienceHighlight(profileData.workExperiences)}
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card className="border-slate-200/90 shadow-none">
+            <CardHeader className="pb-2">
+              <CardDescription className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                <HugeiconsIcon
+                  icon={SparklesIcon}
+                  size={14}
+                  className="text-[#168BFF]"
+                />
+                Skills & Tools
+              </CardDescription>
+              <CardTitle className="font-sans text-2xl font-semibold text-slate-900">
+                {profileData.skills.length}
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="truncate text-xs text-slate-500">
+                {profileData.skills.length > 0
+                  ? profileData.skills
+                      .slice(0, 3)
+                      .map((s) => s.name)
+                      .join(", ")
+                  : "No skills listed yet"}
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card className="border-slate-200/90 shadow-none">
+            <CardHeader className="pb-2">
+              <CardDescription className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                <HugeiconsIcon
+                  icon={Mortarboard01Icon}
+                  size={14}
+                  className="text-[#168BFF]"
+                />
+                Education & Projects
+              </CardDescription>
+              <CardTitle className="font-sans text-2xl font-semibold text-slate-900">
+                {profileData.educations.length + profileData.projects.length}
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-xs text-slate-500">
+                {profileData.educations.length} education ·{" "}
+                {profileData.projects.length} projects
+              </p>
+            </CardContent>
+          </Card>
+        </div>
+      ) : (
+        <Card className="border-red-200 bg-red-50/60 shadow-none">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-2 font-sans text-sm font-semibold text-red-900">
+              <HugeiconsIcon
+                icon={Alert02Icon}
+                size={15}
+                className="text-red-600"
+              />
+              Unable to load profile summary
+            </CardTitle>
           </CardHeader>
+          <CardContent className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-xs text-red-700">
+              {profileRes.error ?? "Please retry loading your profile data."}
+            </p>
+            <RetryRefreshButton
+              label="Retry"
+              className="h-7 shrink-0 border-red-300 bg-white text-xs text-red-700 hover:bg-red-50"
+            />
+          </CardContent>
         </Card>
+      )}
+
+      {/* Snapshot & Resume Cards */}
+      <div className="grid gap-4 sm:grid-cols-2">
+        {profileData ? (
+          <Card className="border-slate-200/90 shadow-none">
+            <CardHeader>
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2 text-base font-normal">
+                  <HugeiconsIcon
+                    icon={User02Icon}
+                    size={16}
+                    className="text-[#168BFF]"
+                  />
+                  Profile Snapshot
+                </CardTitle>
+                <Link
+                  href="/dashboard/profile"
+                  className="text-xs font-medium text-[#168BFF] hover:underline"
+                >
+                  Open editor →
+                </Link>
+              </div>
+              <CardDescription>
+                {profileData.profile.professional_summary
+                  ? profileData.profile.professional_summary.slice(0, 140) +
+                    (profileData.profile.professional_summary.length > 140
+                      ? "..."
+                      : "")
+                  : "Add a professional summary to introduce your background."}
+              </CardDescription>
+            </CardHeader>
+          </Card>
+        ) : null}
 
         <Card className="border-slate-200/90 shadow-none">
           <CardHeader>
@@ -192,23 +276,46 @@ async function DashboardOverview() {
                 href="/dashboard/resume"
                 className="text-xs font-medium text-[#168BFF] hover:underline"
               >
-                View all ({resumes.length}) →
+                {resumesPayload
+                  ? `View all (${resumes.length}) →`
+                  : "Open Resumes →"}
               </Link>
             </div>
-            <CardDescription className="flex items-center gap-2 pt-1">
-              {primaryResume ? (
-                <>
-                  <span className="truncate font-medium text-slate-800">
-                    {primaryResume.file_name}
-                  </span>
-                  <Badge variant="outline" className="text-[10px]">
-                    {primaryResume.parse_status}
-                  </Badge>
-                </>
-              ) : (
-                "No resume uploaded yet."
-              )}
-            </CardDescription>
+
+            {!resumesRes.success ? (
+              <div className="flex flex-col gap-2 pt-1">
+                <p className="text-xs text-red-700">
+                  {resumesRes.error ??
+                    "Unable to load resumes right now. Please retry."}
+                </p>
+                <div>
+                  <RetryRefreshButton
+                    label="Retry"
+                    className="h-7 border-red-300 bg-white text-xs text-red-700 hover:bg-red-50"
+                  />
+                </div>
+              </div>
+            ) : (
+              <CardDescription className="flex items-center gap-2 pt-1">
+                {primaryResume ? (
+                  <>
+                    <span className="truncate font-medium text-slate-800">
+                      {primaryResume.file_name}
+                    </span>
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-200 bg-emerald-50 text-[10px] text-emerald-700"
+                    >
+                      Parsed
+                    </Badge>
+                  </>
+                ) : resumes.length > 0 ? (
+                  "No primary resume selected."
+                ) : (
+                  "No resume uploaded yet."
+                )}
+              </CardDescription>
+            )}
           </CardHeader>
         </Card>
       </div>
