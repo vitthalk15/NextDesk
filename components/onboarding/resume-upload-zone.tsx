@@ -12,6 +12,7 @@ import {
   SparklesIcon,
 } from "@hugeicons/core-free-icons"
 import {
+  getResumeParseStatus,
   retryParseResume,
   uploadAndParseResume,
   type UploadResumeSuccessData,
@@ -41,6 +42,12 @@ interface ActivePendingResumeState {
   leaseExpiresAt: string
 }
 
+interface ActiveParseTracking {
+  id: string
+  fileName: string
+  leaseExpiresAt?: string
+}
+
 interface ResumeUploadZoneProps {
   onSuccess?: (data: UploadResumeSuccessData) => void
   initialFailedResume?: FailedResumeState | null
@@ -51,6 +58,8 @@ interface ResumeUploadZoneProps {
 
 const MAX_SIZE_BYTES = 5 * 1024 * 1024 // 5 MB
 const ALLOWED_EXTENSIONS = [".pdf", ".docx"]
+const POLL_INTERVAL_MS = 3000
+const MAX_CONSECUTIVE_POLL_ERRORS = 3
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -82,6 +91,13 @@ export function ResumeUploadZone({
 }: ResumeUploadZoneProps) {
   const router = useRouter()
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const inFlightRef = useRef(false)
+  const onSuccessRef = useRef(onSuccess)
+
+  useEffect(() => {
+    onSuccessRef.current = onSuccess
+  }, [onSuccess])
+
   const [isDragging, setIsDragging] = useState(false)
   const [uxState, setUxState] = useState<UploadUxState>(() => {
     if (initialActivePendingResume) return "parsing"
@@ -98,22 +114,163 @@ export function ResumeUploadZone({
   const [retryResumeId, setRetryResumeId] = useState<string | null>(
     initialFailedResume?.id ?? null
   )
+  const [canRetry, setCanRetry] = useState<boolean>(() =>
+    Boolean(initialFailedResume?.id)
+  )
   const [retryFileName, setRetryFileName] = useState<string | null>(
     initialActivePendingResume?.fileName ??
       initialFailedResume?.fileName ??
       null
   )
+  const [prevInitialActiveId, setPrevInitialActiveId] = useState<string | null>(
+    initialActivePendingResume?.id ?? null
+  )
+  const [activeParse, setActiveParse] = useState<ActiveParseTracking | null>(
+    () =>
+      initialActivePendingResume
+        ? {
+            id: initialActivePendingResume.id,
+            fileName: initialActivePendingResume.fileName,
+            leaseExpiresAt: initialActivePendingResume.leaseExpiresAt,
+          }
+        : null
+  )
   const [successData, setSuccessData] =
     useState<UploadResumeSuccessData | null>(null)
 
-  // Poll cleanly while another tab/request owns an active pending parse lease
+  if (
+    initialActivePendingResume &&
+    initialActivePendingResume.id !== prevInitialActiveId
+  ) {
+    setPrevInitialActiveId(initialActivePendingResume.id)
+    setActiveParse({
+      id: initialActivePendingResume.id,
+      fileName: initialActivePendingResume.fileName,
+      leaseExpiresAt: initialActivePendingResume.leaseExpiresAt,
+    })
+    setUxState("parsing")
+    setErrorMessage(null)
+    setCanRetry(false)
+  }
+
+  // Poll active parse status cleanly regardless of whether initialActivePendingResume was passed
   useEffect(() => {
-    if (!initialActivePendingResume) return
+    if (!activeParse?.id) return
+
+    let cancelled = false
+    let tickInFlight = false
+    let consecutiveErrors = 0
+    const trackedId = activeParse.id
+    const trackedFileName = activeParse.fileName
+
+    async function pollOnce() {
+      if (cancelled || tickInFlight) return
+      tickInFlight = true
+
+      try {
+        const res = await getResumeParseStatus(trackedId)
+        if (cancelled) return
+
+        if (!res.success || !res.data) {
+          consecutiveErrors += 1
+          if (res.notFound) {
+            setActiveParse(null)
+            setUxState("error")
+            setRetryResumeId(null)
+            setCanRetry(false)
+            setErrorMessage(
+              "The active resume upload could not be found. Please upload your resume again."
+            )
+            router.refresh()
+            return
+          }
+
+          if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+            setActiveParse(null)
+            setUxState("error")
+            setRetryResumeId(null)
+            setCanRetry(false)
+            setErrorMessage(
+              res.error ??
+                "Unable to verify resume parsing status. Please refresh and try again."
+            )
+          }
+          return
+        }
+
+        consecutiveErrors = 0
+        const status = res.data
+
+        if (status.parseStatus === "parsed") {
+          const summary: UploadResumeSuccessData = status.parsedSummary ?? {
+            resumeId: status.resumeId,
+            fileName: status.fileName,
+            skillsCount: 0,
+            workExperiencesCount: 0,
+            educationsCount: 0,
+            projectsCount: 0,
+            certificationsCount: 0,
+          }
+          setActiveParse(null)
+          setProgress(100)
+          setUxState("success")
+          setSuccessData(summary)
+          setErrorMessage(null)
+          setRetryResumeId(null)
+          setCanRetry(false)
+          toast.add({
+            type: "success",
+            title: "Resume parsed successfully",
+            description: `${summary.fileName} saved and profile populated.`,
+          })
+          onSuccessRef.current?.(summary)
+          router.refresh()
+          return
+        }
+
+        if (status.parseStatus === "failed" || !status.leaseActive) {
+          const message =
+            status.parseError ??
+            "The previous resume parsing attempt expired or failed. Please retry."
+          setActiveParse(null)
+          setUxState("error")
+          setRetryResumeId(status.resumeId)
+          setRetryFileName(status.fileName || trackedFileName)
+          setCanRetry(true)
+          setErrorMessage(message)
+          toast.add({
+            type: "error",
+            title: "Resume processing failed",
+            description: message,
+          })
+          router.refresh()
+        }
+      } catch {
+        if (cancelled) return
+        consecutiveErrors += 1
+        if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          setActiveParse(null)
+          setUxState("error")
+          setRetryResumeId(null)
+          setCanRetry(false)
+          setErrorMessage(
+            "Lost connection while checking resume parsing progress. Please refresh to check status."
+          )
+        }
+      } finally {
+        tickInFlight = false
+      }
+    }
+
     const interval = window.setInterval(() => {
-      router.refresh()
-    }, 3000)
-    return () => window.clearInterval(interval)
-  }, [initialActivePendingResume, router])
+      void pollOnce()
+    }, POLL_INTERVAL_MS)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(interval)
+    }
+  }, [activeParse?.id, activeParse?.fileName, router])
 
   useEffect(() => {
     if (uxState !== "uploading" && uxState !== "parsing") return
@@ -127,10 +284,58 @@ export function ResumeUploadZone({
     return () => window.clearInterval(timer)
   }, [uxState])
 
+  function applyFailureState(
+    result: { error: string; data?: { resumeId?: string; fileName?: string; retryable: boolean; inProgress?: boolean; leaseExpiresAt?: string } },
+    fallbackFileName: string | null,
+    toastTitle: string
+  ) {
+    if (result.data?.inProgress && result.data.resumeId) {
+      const trackedName = result.data.fileName ?? fallbackFileName ?? "Resume"
+      setUxState("parsing")
+      setProgress(65)
+      setRetryFileName(trackedName)
+      setRetryResumeId(null)
+      setCanRetry(false)
+      setErrorMessage(null)
+      setActiveParse({
+        id: result.data.resumeId,
+        fileName: trackedName,
+        leaseExpiresAt: result.data.leaseExpiresAt,
+      })
+      return
+    }
+
+    setActiveParse(null)
+    setUxState("error")
+    setErrorMessage(result.error)
+
+    if (result.data?.retryable && result.data.resumeId) {
+      setRetryResumeId(result.data.resumeId)
+      setRetryFileName(result.data.fileName ?? fallbackFileName)
+      setCanRetry(true)
+    } else {
+      setRetryResumeId(null)
+      if (fallbackFileName && result.data?.fileName) {
+        setRetryFileName(result.data.fileName)
+      }
+      setCanRetry(Boolean(result.data?.retryable))
+    }
+
+    toast.add({
+      type: "error",
+      title: toastTitle,
+      description: result.error,
+    })
+  }
+
   async function handleFileUpload(file: File) {
+    if (inFlightRef.current || uxState === "uploading" || uxState === "parsing") {
+      return
+    }
+
     const validationError = validateClientFile(file)
     if (validationError) {
-      // Preserve existing retryResumeId & retryFileName when replacement validation fails
+      // Preserve existing retry state when replacement validation fails
       setErrorMessage(validationError)
       setUxState("error")
       toast.add({
@@ -141,10 +346,12 @@ export function ResumeUploadZone({
       return
     }
 
-    // Valid replacement accepted: clear previous retry target
+    inFlightRef.current = true
+    setActiveParse(null)
     setSelectedFile(file)
     setErrorMessage(null)
     setRetryResumeId(null)
+    setCanRetry(false)
     setRetryFileName(file.name)
     setProgress(15)
     setUxState("uploading")
@@ -160,31 +367,16 @@ export function ResumeUploadZone({
       const result = await uploadAndParseResume(formData)
 
       if (!result.success) {
-        if (result.data?.inProgress) {
-          setUxState("parsing")
-          setRetryFileName(result.data.fileName ?? file.name)
-          setErrorMessage(null)
-          router.refresh()
-          return
-        }
-
-        setUxState("error")
-        setErrorMessage(result.error)
-        if (result.data?.retryable && result.data.resumeId) {
-          setRetryResumeId(result.data.resumeId)
-          setRetryFileName(result.data.fileName ?? file.name)
-        }
-        toast.add({
-          type: "error",
-          title: "Resume processing failed",
-          description: result.error,
-        })
+        applyFailureState(result, file.name, "Resume processing failed")
         return
       }
 
+      setActiveParse(null)
       setProgress(100)
       setUxState("success")
       setSuccessData(result.data)
+      setRetryResumeId(null)
+      setCanRetry(false)
       toast.add({
         type: "success",
         title: "Resume parsed successfully",
@@ -192,7 +384,9 @@ export function ResumeUploadZone({
       })
       onSuccess?.(result.data)
     } catch {
+      setActiveParse(null)
       setUxState("error")
+      setCanRetry(true)
       setErrorMessage(
         "A network error occurred while uploading your resume. Please try again."
       )
@@ -203,20 +397,27 @@ export function ResumeUploadZone({
       })
     } finally {
       window.clearTimeout(parsingTimer)
+      inFlightRef.current = false
     }
   }
 
   async function handleRetry() {
+    if (inFlightRef.current || uxState === "uploading" || uxState === "parsing") {
+      return
+    }
+
     if (!retryResumeId) {
-      if (selectedFile) {
+      if (selectedFile && canRetry) {
         await handleFileUpload(selectedFile)
       } else {
         setUxState("idle")
         setErrorMessage(null)
+        setCanRetry(false)
       }
       return
     }
 
+    inFlightRef.current = true
     setErrorMessage(null)
     setProgress(52)
     setUxState("parsing")
@@ -224,24 +425,16 @@ export function ResumeUploadZone({
     try {
       const result = await retryParseResume(retryResumeId)
       if (!result.success) {
-        if (result.data?.inProgress) {
-          setUxState("parsing")
-          router.refresh()
-          return
-        }
-        setUxState("error")
-        setErrorMessage(result.error)
-        toast.add({
-          type: "error",
-          title: "Retry failed",
-          description: result.error,
-        })
+        applyFailureState(result, retryFileName, "Retry failed")
         return
       }
 
+      setActiveParse(null)
       setProgress(100)
       setUxState("success")
       setSuccessData(result.data)
+      setRetryResumeId(null)
+      setCanRetry(false)
       toast.add({
         type: "success",
         title: "Resume parsed successfully",
@@ -249,8 +442,12 @@ export function ResumeUploadZone({
       })
       onSuccess?.(result.data)
     } catch {
+      setActiveParse(null)
       setUxState("error")
+      setCanRetry(true)
       setErrorMessage("Network error while retrying. Please try again.")
+    } finally {
+      inFlightRef.current = false
     }
   }
 
@@ -266,7 +463,9 @@ export function ResumeUploadZone({
     event.preventDefault()
     event.stopPropagation()
     setIsDragging(false)
-    if (uxState === "uploading" || uxState === "parsing") return
+    if (inFlightRef.current || uxState === "uploading" || uxState === "parsing") {
+      return
+    }
     const file = event.dataTransfer.files?.[0]
     if (file) {
       void handleFileUpload(file)
@@ -274,6 +473,8 @@ export function ResumeUploadZone({
   }
 
   const isBusy = uxState === "uploading" || uxState === "parsing"
+  const showRetryButton =
+    canRetry && (Boolean(retryResumeId) || Boolean(selectedFile))
 
   return (
     <div className={cn("w-full space-y-3", className)}>
@@ -328,7 +529,10 @@ export function ResumeUploadZone({
               />
               <div className="min-w-0 text-left">
                 <p className="max-w-[220px] truncate text-xs font-semibold text-slate-900">
-                  {selectedFile?.name ?? retryFileName ?? "Resume"}
+                  {activeParse?.fileName ??
+                    selectedFile?.name ??
+                    retryFileName ??
+                    "Resume"}
                 </p>
                 {selectedFile ? (
                   <p className="text-[11px] text-slate-500">
@@ -394,7 +598,9 @@ export function ResumeUploadZone({
                 }}
               >
                 <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={2} />
-                {retryResumeId ? "Upload Different File" : "Select Resume"}
+                {retryResumeId || uxState === "error"
+                  ? "Upload Different File"
+                  : "Select Resume"}
               </Button>
             </div>
           </>
@@ -422,7 +628,7 @@ export function ResumeUploadZone({
             </div>
           </div>
 
-          {retryResumeId || selectedFile ? (
+          {showRetryButton ? (
             <Button
               type="button"
               size="sm"

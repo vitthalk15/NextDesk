@@ -15,12 +15,43 @@ Copy `.env.example` to `.env.local` and configure:
 
 ## Database Migrations
 
-Apply the SQL migrations in `supabase/migrations/` to your Supabase project (`supabase db push` or via the Supabase SQL Editor).
+Configuring `.env.local` connects the Next.js application to your Supabase project at runtime, but it does **not** link the Supabase CLI for schema deployments.
+
+To deploy the SQL migrations in `supabase/migrations/` to a hosted Supabase project from a fresh checkout:
+
+1. Install and authenticate with the Supabase CLI (if you haven't already):
+
+```bash
+npm install -g supabase
+supabase login
+```
+
+2. Link your local repository to your hosted Supabase project ref:
+
+```bash
+supabase link --project-ref <project-ref>
+```
+
+3. Push all pending migrations in `supabase/migrations/` to the remote database:
+
+```bash
+supabase db push --remote
+```
+
+Alternatively, you can review and apply the SQL files in `supabase/migrations/` directly in the Supabase Dashboard SQL Editor.
 
 ## Deployment Notes (Upload Limits)
 
-- `next.config.ts` sets `experimental.serverActions.bodySizeLimit: "6mb"` so Server Action uploads up to the **5 MB** resume limit (plus multipart overhead) are accepted by Next.js.
-- **Platform request-size caps**: Managed serverless platforms such as Vercel enforce a **4.5 MB** platform request body limit on serverless functions that cannot be raised via `next.config.ts`. For production deployments expecting 4.5–5 MB uploads through Server Actions, deploy on a Node.js host/proxy configured for >= 6 MB bodies or ensure uploaded resumes remain under 4.3 MB on Vercel.
+- `next.config.ts` sets `experimental.serverActions.bodySizeLimit: "6mb"` so Next.js accepts Server Action resume uploads up to the **5 MB** limit (plus multipart form overhead).
+- **Hosting platform request limits**: `next.config.ts` does not override upstream platform body caps.
+  - On standard Vercel deployments using default Serverless Function limits, request bodies are capped at **4.5 MB**—keep uploaded resumes **under 4.3 MB** unless configured otherwise.
+  - On eligible Vercel Node.js deployments, you can support the full **5 MB** upload limit by configuring **4 GB** of function memory and setting the opt-in environment variable `VERCEL_SUPPORT_LARGE_REQUEST_BODY=1` (subject to Vercel plan and runtime eligibility).
+  - On self-hosted Node.js deployments, ensure any reverse proxy (e.g., Nginx, Cloudflare) also allows bodies `>= 6 MB`.
+
+## Resume Privacy & Data Handling
+
+- **AI Resume Processing**: Extracted text from uploaded PDF/DOCX resumes (including contact information, links, work history, education, skills, projects, and certifications needed to populate your profile) is sent server-side to Google Gemini via `GOOGLE_GENERATIVE_AI_API_KEY`. Standard US SSN-like patterns (`XXX-XX-XXXX`) are redacted before transmission. API retention and training/handling policies are governed by your configured Google Gemini API plan and Google API terms.
+- **Storage & Deletion Semantics**: Uploaded resume files are stored in the private `resumes` Supabase Storage bucket under user-scoped paths. Deleting a resume removes the object from Supabase Storage and deletes the `resumes` metadata record via recoverable two-phase deletion, while intentionally preserving your edited profile and profile collections (`work_experiences`, `educations`, `skills`, `projects`, `certifications`).
 
 ## Getting Started
 

@@ -247,6 +247,7 @@ export type Database = {
           parse_attempt_token: string | null
           parse_error: string | null
           parse_lease_expires_at: string | null
+          parse_profile_baseline_at: string | null
           parse_status: string
           parsed_at: string | null
           parsed_data: Json
@@ -266,6 +267,7 @@ export type Database = {
           parse_attempt_token?: string | null
           parse_error?: string | null
           parse_lease_expires_at?: string | null
+          parse_profile_baseline_at?: string | null
           parse_status?: string
           parsed_at?: string | null
           parsed_data?: Json
@@ -285,6 +287,7 @@ export type Database = {
           parse_attempt_token?: string | null
           parse_error?: string | null
           parse_lease_expires_at?: string | null
+          parse_profile_baseline_at?: string | null
           parse_status?: string
           parsed_at?: string | null
           parsed_data?: Json
@@ -372,6 +375,24 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      admit_resume_upload: {
+        Args: {
+          p_attempt_token: string
+          p_file_name: string
+          p_file_size: number
+          p_lease_seconds?: number
+          p_mime_type: string
+          p_storage_path: string
+        }
+        Returns: {
+          active_file_name: string
+          active_lease_expires_at: string
+          active_resume_id: string
+          admitted: boolean
+          file_name: string
+          resume_id: string
+        }[]
+      }
       claim_resume_parse_attempt: {
         Args: {
           p_attempt_token: string
@@ -393,6 +414,19 @@ export type Database = {
       finalize_resume_deletion: {
         Args: { p_resume_id: string }
         Returns: boolean
+      }
+      get_onboarding_gate_status: {
+        Args: never
+        Returns: {
+          active_pending_file_name: string
+          active_pending_id: string
+          active_pending_lease_expires_at: string
+          failed_error: string
+          failed_file_name: string
+          failed_id: string
+          onboarding_completed: boolean
+          resume_count: number
+        }[]
       }
       mark_resume_for_deletion: {
         Args: { p_resume_id: string }

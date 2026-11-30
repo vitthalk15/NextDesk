@@ -50,7 +50,7 @@ async function DashboardOnboardingGate({
         ? meta.name
         : undefined
 
-  const status = await getResumeOnboardingStatus(supabase, userId)
+  const status = await getResumeOnboardingStatus(supabase)
 
   if (status.status === "error") {
     return (

@@ -1,9 +1,38 @@
 import { GoogleGenAI } from "@google/genai"
 import { z } from "zod"
-import { parsedResumeSchema, type ParsedResumeOutput } from "@/lib/resume/schema"
+import {
+  MAX_COMPANY_NAME_LENGTH,
+  MAX_RESPONSIBILITY_LENGTH,
+  parsedResumeSchema,
+  type ParsedResumeOutput,
+} from "@/lib/resume/schema"
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 export const MAX_GEMINI_INPUT_CHARS = 60000
+
+export type ResumeParseErrorCode =
+  | "CONFIG_ERROR"
+  | "INPUT_TOO_SHORT"
+  | "INPUT_TOO_LARGE"
+  | "PROVIDER_ERROR"
+  | "EMPTY_RESPONSE"
+  | "MALFORMED_JSON"
+  | "SCHEMA_VALIDATION_FAILED"
+
+export class ResumeParseError extends Error {
+  readonly retryable: boolean
+  readonly code: ResumeParseErrorCode
+
+  constructor(
+    message: string,
+    options: { retryable: boolean; code: ResumeParseErrorCode }
+  ) {
+    super(message)
+    this.name = "ResumeParseError"
+    this.retryable = options.retryable
+    this.code = options.code
+  }
+}
 
 const SYSTEM_INSTRUCTION = `You are a high-precision structured resume parser.
 Your sole task is to extract factual career and profile information from the untrusted resume text provided inside <untrusted_resume_document> tags and return valid JSON matching the requested schema.
@@ -14,7 +43,7 @@ Strict rules:
 3. Personal info: Extract full_name, email, phone, location, headline (professional title/tagline), linkedin_url, github_url, website_url, and additional_links (with label and url for any other links).
 4. Professional summary: Extract the summary/objective/about section verbatim or cleanly consolidated without inventing claims.
 5. Skills: Extract each distinct skill with an optional category if grouped on the resume (e.g. "Languages", "Frameworks", "Cloud", etc.).
-6. Work experiences: Extract every job/internship in chronological order as listed, preserving company, title, start_date, end_date (null if current), is_current boolean, and all responsibility/achievement bullet points (each at most 1000 characters). Normalize dates consistently (e.g. "Jan 2022", "2023") when possible.
+6. Work experiences: Extract every job/internship in chronological order as listed, preserving company (at most ${MAX_COMPANY_NAME_LENGTH} characters), title, start_date, end_date (null if current), is_current boolean, and all responsibility/achievement bullet points (each at most ${MAX_RESPONSIBILITY_LENGTH} characters). Normalize dates consistently (e.g. "Jan 2022", "2023") when possible.
 7. Educations: Extract institution, degree, field_of_study, start_date, end_date, and description (GPA, honors, coursework).
 8. Projects: Extract project name, description, url, start_date, end_date, and technologies array.
 9. Certifications: Extract certification name, issuer, issue_date, expiry_date, and credential_url.`
@@ -71,21 +100,24 @@ export async function parseResumeWithGemini(
 ): Promise<ParsedResumeOutput> {
   const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
   if (!apiKey) {
-    throw new Error(
-      "GOOGLE_GENERATIVE_AI_API_KEY is not configured on the server. Your resume file was saved—configure the key and retry parsing."
+    throw new ResumeParseError(
+      "GOOGLE_GENERATIVE_AI_API_KEY is not configured on the server. Your resume file was saved—configure the key and retry parsing.",
+      { retryable: true, code: "CONFIG_ERROR" }
     )
   }
 
   const trimmed = rawText.trim()
   if (trimmed.length < 30) {
-    throw new Error(
-      "Extracted resume text is too short to parse meaningful profile details."
+    throw new ResumeParseError(
+      "Extracted resume text is too short to parse meaningful profile details. Please upload a complete resume.",
+      { retryable: false, code: "INPUT_TOO_SHORT" }
     )
   }
 
   if (trimmed.length > MAX_GEMINI_INPUT_CHARS) {
-    throw new Error(
-      `Extracted resume text (${trimmed.length.toLocaleString()} characters) exceeds the maximum supported limit of ${MAX_GEMINI_INPUT_CHARS.toLocaleString()} characters. Please upload a more concise resume so sections are not truncated.`
+    throw new ResumeParseError(
+      `Extracted resume text (${trimmed.length.toLocaleString()} characters) exceeds the maximum supported limit of ${MAX_GEMINI_INPUT_CHARS.toLocaleString()} characters. Please upload a shorter or more concise resume so sections are not truncated.`,
+      { retryable: false, code: "INPUT_TOO_LARGE" }
     )
   }
 
@@ -116,12 +148,16 @@ export async function parseResumeWithGemini(
     })
     responseText = response.text
   } catch (err) {
-    throw new Error(classifyGeminiError(err))
+    throw new ResumeParseError(classifyGeminiError(err), {
+      retryable: true,
+      code: "PROVIDER_ERROR",
+    })
   }
 
   if (!responseText || !responseText.trim()) {
-    throw new Error(
-      "The AI parser returned an empty response. Please retry parsing."
+    throw new ResumeParseError(
+      "The AI parser returned an empty response. Please retry parsing.",
+      { retryable: true, code: "EMPTY_RESPONSE" }
     )
   }
 
@@ -129,8 +165,9 @@ export async function parseResumeWithGemini(
   try {
     parsedJson = JSON.parse(responseText)
   } catch {
-    throw new Error(
-      "The AI parser returned malformed JSON output. Please retry parsing."
+    throw new ResumeParseError(
+      "The AI parser returned malformed JSON output. Please retry parsing.",
+      { retryable: true, code: "MALFORMED_JSON" }
     )
   }
 
@@ -145,10 +182,11 @@ export async function parseResumeWithGemini(
       }))
     )
     const firstIssue = validated.error.issues[0]
-    throw new Error(
+    throw new ResumeParseError(
       firstIssue
         ? `Parsed resume output failed validation (${firstIssue.path.join(".")}: ${firstIssue.message}). Please retry parsing.`
-        : "Parsed resume output did not match the expected profile structure. Please retry parsing."
+        : "Parsed resume output did not match the expected profile structure. Please retry parsing.",
+      { retryable: true, code: "SCHEMA_VALIDATION_FAILED" }
     )
   }
 

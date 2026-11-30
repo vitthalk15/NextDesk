@@ -37,70 +37,142 @@ export type UserResumesQueryResult =
     }
   | { ok: false; error: string }
 
+export interface ResumeSnapshotRow extends ResumeRecord {
+  deleted_at: string | null
+}
+
+export function partitionResumesSnapshot(rows: ResumeSnapshotRow[]): {
+  resumes: ResumeRecord[]
+  pendingDeletions: ResumeRecord[]
+} {
+  const resumes: ResumeRecord[] = []
+  const pendingDeletions: ResumeRecord[] = []
+
+  for (const row of rows) {
+    const record: ResumeRecord = {
+      id: row.id,
+      file_name: row.file_name,
+      storage_path: row.storage_path,
+      file_size: row.file_size,
+      mime_type: row.mime_type,
+      is_primary: row.is_primary,
+      parse_status: row.parse_status,
+      parse_error: row.parse_error,
+      parsed_at: row.parsed_at,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }
+
+    if (row.deleted_at === null) {
+      resumes.push(record)
+    } else {
+      pendingDeletions.push(record)
+    }
+  }
+
+  return { resumes, pendingDeletions }
+}
+
+export interface OnboardingGateRow {
+  onboarding_completed: boolean
+  resume_count: number
+  active_pending_id: string | null
+  active_pending_file_name: string | null
+  active_pending_lease_expires_at: string | null
+  failed_id: string | null
+  failed_file_name: string | null
+  failed_error: string | null
+}
+
+export function resolveOnboardingGateRow(
+  row: OnboardingGateRow | null | undefined
+): OnboardingGateStatus {
+  if (!row) {
+    return {
+      status: "required",
+      needsOnboarding: true,
+      resumeCount: 0,
+      activePendingResume: null,
+      failedResume: null,
+    }
+  }
+
+  if (row.onboarding_completed) {
+    return {
+      status: "completed",
+      needsOnboarding: false,
+      resumeCount: row.resume_count,
+    }
+  }
+
+  const activePendingResume =
+    row.active_pending_id &&
+    row.active_pending_file_name &&
+    row.active_pending_lease_expires_at
+      ? {
+          id: row.active_pending_id,
+          fileName: row.active_pending_file_name,
+          leaseExpiresAt: row.active_pending_lease_expires_at,
+        }
+      : null
+
+  const failedResume =
+    !activePendingResume && row.failed_id && row.failed_file_name
+      ? {
+          id: row.failed_id,
+          fileName: row.failed_file_name,
+          error:
+            row.failed_error ??
+            "The previous resume parsing attempt expired or failed. Please retry.",
+        }
+      : null
+
+  return {
+    status: "required",
+    needsOnboarding: true,
+    resumeCount: row.resume_count,
+    activePendingResume,
+    failedResume,
+  }
+}
+
 export async function getUserResumes(
   supabase: SupabaseClient<Database>,
   userId: string
 ): Promise<UserResumesQueryResult> {
-  const [activeRes, deletingRes] = await Promise.all([
-    supabase
-      .from("resumes")
-      .select(
-        "id, file_name, storage_path, file_size, mime_type, is_primary, parse_status, parse_error, parsed_at, created_at, updated_at"
-      )
-      .eq("user_id", userId)
-      .is("deleted_at", null)
-      .order("created_at", { ascending: false }),
-    supabase
-      .from("resumes")
-      .select(
-        "id, file_name, storage_path, file_size, mime_type, is_primary, parse_status, parse_error, parsed_at, created_at, updated_at"
-      )
-      .eq("user_id", userId)
-      .not("deleted_at", "is", null)
-      .order("created_at", { ascending: false }),
-  ])
+  // Read active and pending-deletion rows from a single consistent DB snapshot
+  const { data, error } = await supabase
+    .from("resumes")
+    .select(
+      "id, file_name, storage_path, file_size, mime_type, is_primary, parse_status, parse_error, parsed_at, deleted_at, created_at, updated_at"
+    )
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false })
 
-  const queryError = activeRes.error ?? deletingRes.error
-  if (queryError) {
-    console.error("Failed to fetch resumes:", queryError.message)
+  if (error) {
+    console.error("Failed to fetch resumes:", error.message)
     return {
       ok: false,
       error: "Unable to load your uploaded resumes right now. Please retry.",
     }
   }
 
+  const { resumes, pendingDeletions } = partitionResumesSnapshot(data ?? [])
   return {
     ok: true,
-    resumes: activeRes.data ?? [],
-    pendingDeletions: deletingRes.data ?? [],
+    resumes,
+    pendingDeletions,
   }
 }
 
 export async function getResumeOnboardingStatus(
-  supabase: SupabaseClient<Database>,
-  userId: string
+  supabase: SupabaseClient<Database>
 ): Promise<OnboardingGateStatus> {
   try {
-    const [{ count, error: countError }, { data: profile, error: profileError }] =
-      await Promise.all([
-        supabase
-          .from("resumes")
-          .select("*", { count: "exact", head: true })
-          .eq("user_id", userId)
-          .is("deleted_at", null),
-        supabase
-          .from("profiles")
-          .select("onboarding_completed_at")
-          .eq("id", userId)
-          .maybeSingle(),
-      ])
+    const { data, error } = await supabase.rpc("get_onboarding_gate_status")
 
-    if (countError || profileError) {
-      const msg =
-        countError?.message ??
-        profileError?.message ??
-        "Unable to verify onboarding status."
-      console.error("Error checking onboarding status:", msg)
+    if (error) {
+      console.error("Error checking onboarding status:", error.message)
       return {
         status: "error",
         needsOnboarding: true,
@@ -108,94 +180,7 @@ export async function getResumeOnboardingStatus(
       }
     }
 
-    const resumeCount = count ?? 0
-    const onboardingCompleted = Boolean(profile?.onboarding_completed_at)
-
-    if (onboardingCompleted && resumeCount > 0) {
-      return {
-        status: "completed",
-        needsOnboarding: false,
-        resumeCount,
-      }
-    }
-
-    // Even if count > 0, check whether onboarding_completed_at is null (initial parse failed/pending)
-    if (onboardingCompleted) {
-      return {
-        status: "completed",
-        needsOnboarding: false,
-        resumeCount,
-      }
-    }
-
-    let activePendingResume: {
-      id: string
-      fileName: string
-      leaseExpiresAt: string
-    } | null = null
-    let failedResume: {
-      id: string
-      fileName: string
-      error: string | null
-    } | null = null
-
-    if (resumeCount > 0) {
-      const { data: latestUnparsed, error: unparsedError } = await supabase
-        .from("resumes")
-        .select(
-          "id, file_name, parse_error, parse_status, parse_attempt_token, parse_lease_expires_at"
-        )
-        .eq("user_id", userId)
-        .is("deleted_at", null)
-        .in("parse_status", ["failed", "pending"])
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle()
-
-      if (unparsedError) {
-        return {
-          status: "error",
-          needsOnboarding: true,
-          error:
-            "Could not check your resume parsing status. Please retry.",
-        }
-      }
-
-      if (latestUnparsed) {
-        const nowMs = Date.now()
-        const leaseExpiryMs = latestUnparsed.parse_lease_expires_at
-          ? Date.parse(latestUnparsed.parse_lease_expires_at)
-          : 0
-        const hasActiveLease =
-          latestUnparsed.parse_status === "pending" &&
-          Boolean(latestUnparsed.parse_attempt_token) &&
-          leaseExpiryMs > nowMs
-
-        if (hasActiveLease && latestUnparsed.parse_lease_expires_at) {
-          activePendingResume = {
-            id: latestUnparsed.id,
-            fileName: latestUnparsed.file_name,
-            leaseExpiresAt: latestUnparsed.parse_lease_expires_at,
-          }
-        } else {
-          failedResume = {
-            id: latestUnparsed.id,
-            fileName: latestUnparsed.file_name,
-            error:
-              latestUnparsed.parse_error ??
-              "The previous resume parsing attempt expired or failed. Please retry.",
-          }
-        }
-      }
-    }
-
-    return {
-      status: "required",
-      needsOnboarding: true,
-      resumeCount,
-      activePendingResume,
-      failedResume,
-    }
+    return resolveOnboardingGateRow(data?.[0])
   } catch (err) {
     console.error("Unexpected error checking onboarding status:", err)
     return {

@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+export const MAX_COMPANY_NAME_LENGTH = 160
 export const MAX_RESPONSIBILITY_LENGTH = 1000
 
 export const additionalLinkSchema = z.object({
@@ -28,7 +29,14 @@ export const parsedResumeSchema = z.object({
   ),
   work_experiences: z.array(
     z.object({
-      company: z.string().trim().min(1),
+      company: z
+        .string()
+        .trim()
+        .min(1)
+        .max(
+          MAX_COMPANY_NAME_LENGTH,
+          `Company name must be ${MAX_COMPANY_NAME_LENGTH} characters or fewer`
+        ),
       title: z.string().trim().min(1),
       start_date: z.string().nullable(),
       end_date: z.string().nullable(),
@@ -96,7 +104,14 @@ export const profileUpdateSchema = z.object({
 
 export const workExperienceItemSchema = z.object({
   id: z.string().optional(),
-  company: z.string().trim().min(1, "Company name is required").max(160),
+  company: z
+    .string()
+    .trim()
+    .min(1, "Company name is required")
+    .max(
+      MAX_COMPANY_NAME_LENGTH,
+      `Company name must be ${MAX_COMPANY_NAME_LENGTH} characters or fewer`
+    ),
   title: z.string().trim().min(1, "Job title is required").max(160),
   start_date: z.string().trim().max(60),
   end_date: z.string().trim().max(60),

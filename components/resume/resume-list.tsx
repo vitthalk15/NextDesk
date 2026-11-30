@@ -162,10 +162,13 @@ export function ResumeList({
       if (!res.success) {
         setActionError(res.error)
         toast.add({
-          type: "error",
-          title: "Retry failed",
+          type: res.data?.inProgress ? "info" : "error",
+          title: res.data?.inProgress ? "Parsing in progress" : "Retry failed",
           description: res.error,
         })
+        if (res.data?.inProgress || res.data?.stateUnconfirmed) {
+          router.refresh()
+        }
         return
       }
 

@@ -7,6 +7,7 @@
 alter table public.resumes
   add column if not exists parse_attempt_token uuid,
   add column if not exists parse_lease_expires_at timestamptz,
+  add column if not exists parse_profile_baseline_at timestamptz,
   add column if not exists deleted_at timestamptz;
 
 create index if not exists resumes_user_active_created_idx
@@ -34,9 +35,14 @@ declare
   v_user_id uuid := (select auth.uid());
   v_resume public.resumes%rowtype;
   v_active_other_count integer;
+  v_baseline_updated_at timestamptz;
 begin
   if v_user_id is null then
     raise exception 'UNAUTHORIZED';
+  end if;
+
+  if p_attempt_token is null then
+    raise exception 'INVALID_ATTEMPT_TOKEN';
   end if;
 
   perform pg_advisory_xact_lock(hashtext(v_user_id::text), hashtext('resume_parse_claim'));
@@ -80,11 +86,17 @@ begin
     raise exception 'USER_PARSE_LIMIT_REACHED';
   end if;
 
+  select p.updated_at
+  into v_baseline_updated_at
+  from public.profiles p
+  where p.id = v_user_id;
+
   update public.resumes r
   set
     parse_status = 'pending',
     parse_attempt_token = p_attempt_token,
-    parse_lease_expires_at = now() + make_interval(secs => greatest(p_lease_seconds, 30)),
+    parse_lease_expires_at = now() + make_interval(secs => greatest(coalesce(p_lease_seconds, 120), 30)),
+    parse_profile_baseline_at = v_baseline_updated_at,
     parse_error = null
   where r.id = p_resume_id
     and r.user_id = v_user_id;
@@ -123,7 +135,9 @@ begin
     and r.user_id = v_user_id
     and r.deleted_at is null
     and r.parse_attempt_token = p_attempt_token
-    and r.parse_status = 'pending';
+    and r.parse_status = 'pending'
+    and r.parse_lease_expires_at is not null
+    and r.parse_lease_expires_at >= now();
 
   return found;
 end;
@@ -186,11 +200,24 @@ declare
   v_existing_name text;
   v_existing_email text;
   v_existing_onboarded_at timestamptz;
+  v_existing_updated_at timestamptz;
   v_parsed_name text;
   v_parsed_email text;
 begin
   if v_user_id is null then
     raise exception 'UNAUTHORIZED';
+  end if;
+
+  if p_profile is null or jsonb_typeof(p_profile) <> 'object' then
+    raise exception 'INVALID_IMPORT_PAYLOAD';
+  end if;
+
+  if p_skills is null or jsonb_typeof(p_skills) <> 'array'
+     or p_work_experiences is null or jsonb_typeof(p_work_experiences) <> 'array'
+     or p_educations is null or jsonb_typeof(p_educations) <> 'array'
+     or p_projects is null or jsonb_typeof(p_projects) <> 'array'
+     or p_certifications is null or jsonb_typeof(p_certifications) <> 'array' then
+    raise exception 'INVALID_IMPORT_PAYLOAD';
   end if;
 
   -- Serialize all resume imports and profile collection writes for this user
@@ -215,13 +242,28 @@ begin
   end if;
 
   if v_resume.parse_attempt_token is distinct from p_attempt_token
-     or v_resume.parse_status <> 'pending' then
+     or v_resume.parse_status <> 'pending'
+     or v_resume.parse_lease_expires_at is null
+     or v_resume.parse_lease_expires_at < now() then
     raise exception 'STALE_PARSE_ATTEMPT';
   end if;
 
-  -- Replace child collections atomically
-  delete from public.skills where user_id = v_user_id;
-  if jsonb_typeof(p_skills) = 'array' and jsonb_array_length(p_skills) > 0 then
+  select p.full_name, p.email, p.onboarding_completed_at, p.updated_at
+  into v_existing_name, v_existing_email, v_existing_onboarded_at, v_existing_updated_at
+  from public.profiles p
+  where p.id = v_user_id
+  for update;
+
+  if found
+     and v_existing_onboarded_at is not null
+     and v_resume.parse_profile_baseline_at is not null
+     and v_existing_updated_at is distinct from v_resume.parse_profile_baseline_at then
+    raise exception 'PROFILE_MODIFIED_CONCURRENTLY';
+  end if;
+
+  -- Replace non-empty child collections atomically; preserve existing data when parser returns []
+  if jsonb_array_length(p_skills) > 0 then
+    delete from public.skills where user_id = v_user_id;
     insert into public.skills (user_id, name, category, sort_order)
     select
       v_user_id,
@@ -231,8 +273,8 @@ begin
     from jsonb_array_elements(p_skills) with ordinality as t(item, ord);
   end if;
 
-  delete from public.work_experiences where user_id = v_user_id;
-  if jsonb_typeof(p_work_experiences) = 'array' and jsonb_array_length(p_work_experiences) > 0 then
+  if jsonb_array_length(p_work_experiences) > 0 then
+    delete from public.work_experiences where user_id = v_user_id;
     insert into public.work_experiences (
       user_id, company, title, start_date, end_date, is_current, responsibilities, sort_order
     )
@@ -258,8 +300,8 @@ begin
     from jsonb_array_elements(p_work_experiences) with ordinality as t(item, ord);
   end if;
 
-  delete from public.educations where user_id = v_user_id;
-  if jsonb_typeof(p_educations) = 'array' and jsonb_array_length(p_educations) > 0 then
+  if jsonb_array_length(p_educations) > 0 then
+    delete from public.educations where user_id = v_user_id;
     insert into public.educations (
       user_id, institution, degree, field_of_study, start_date, end_date, description, sort_order
     )
@@ -275,8 +317,8 @@ begin
     from jsonb_array_elements(p_educations) with ordinality as t(item, ord);
   end if;
 
-  delete from public.projects where user_id = v_user_id;
-  if jsonb_typeof(p_projects) = 'array' and jsonb_array_length(p_projects) > 0 then
+  if jsonb_array_length(p_projects) > 0 then
+    delete from public.projects where user_id = v_user_id;
     insert into public.projects (
       user_id, name, description, url, start_date, end_date, technologies, sort_order
     )
@@ -299,8 +341,8 @@ begin
     from jsonb_array_elements(p_projects) with ordinality as t(item, ord);
   end if;
 
-  delete from public.certifications where user_id = v_user_id;
-  if jsonb_typeof(p_certifications) = 'array' and jsonb_array_length(p_certifications) > 0 then
+  if jsonb_array_length(p_certifications) > 0 then
+    delete from public.certifications where user_id = v_user_id;
     insert into public.certifications (
       user_id, name, issuer, issue_date, expiry_date, credential_url, sort_order
     )
@@ -316,12 +358,6 @@ begin
   end if;
 
   -- Upsert profile fields & onboarding completion
-  select p.full_name, p.email, p.onboarding_completed_at
-  into v_existing_name, v_existing_email, v_existing_onboarded_at
-  from public.profiles p
-  where p.id = v_user_id
-  for update;
-
   v_parsed_name := nullif(trim(coalesce(p_profile->>'full_name', '')), '');
   v_parsed_email := nullif(trim(coalesce(p_profile->>'email', '')), '');
 
@@ -352,7 +388,12 @@ begin
     nullif(trim(coalesce(p_profile->>'linkedin_url', '')), ''),
     nullif(trim(coalesce(p_profile->>'github_url', '')), ''),
     nullif(trim(coalesce(p_profile->>'website_url', '')), ''),
-    coalesce(p_profile->'additional_links', '[]'::jsonb),
+    case
+      when p_profile->'additional_links' is not null
+           and jsonb_typeof(p_profile->'additional_links') = 'array' then
+        p_profile->'additional_links'
+      else '[]'::jsonb
+    end,
     p_resume_id,
     true,
     coalesce(v_existing_onboarded_at, now())
@@ -360,14 +401,17 @@ begin
   on conflict (id) do update set
     full_name = coalesce(v_parsed_name, public.profiles.full_name),
     email = coalesce(public.profiles.email, v_parsed_email),
-    phone = excluded.phone,
-    location = excluded.location,
-    headline = excluded.headline,
-    professional_summary = excluded.professional_summary,
-    linkedin_url = excluded.linkedin_url,
-    github_url = excluded.github_url,
-    website_url = excluded.website_url,
-    additional_links = excluded.additional_links,
+    phone = coalesce(excluded.phone, public.profiles.phone),
+    location = coalesce(excluded.location, public.profiles.location),
+    headline = coalesce(excluded.headline, public.profiles.headline),
+    professional_summary = coalesce(excluded.professional_summary, public.profiles.professional_summary),
+    linkedin_url = coalesce(excluded.linkedin_url, public.profiles.linkedin_url),
+    github_url = coalesce(excluded.github_url, public.profiles.github_url),
+    website_url = coalesce(excluded.website_url, public.profiles.website_url),
+    additional_links = case
+      when jsonb_array_length(excluded.additional_links) > 0 then excluded.additional_links
+      else public.profiles.additional_links
+    end,
     active_resume_id = excluded.active_resume_id,
     onboarding_completed = true,
     onboarding_completed_at = coalesce(public.profiles.onboarding_completed_at, now());
@@ -408,11 +452,15 @@ begin
     raise exception 'UNAUTHORIZED';
   end if;
 
+  if p_items is null or jsonb_typeof(p_items) <> 'array' then
+    raise exception 'INVALID_ITEMS_PAYLOAD';
+  end if;
+
   perform pg_advisory_xact_lock(hashtext(v_user_id::text), hashtext('work_experiences'));
 
   delete from public.work_experiences where user_id = v_user_id;
 
-  if jsonb_typeof(p_items) = 'array' and jsonb_array_length(p_items) > 0 then
+  if jsonb_array_length(p_items) > 0 then
     return query
     insert into public.work_experiences (
       user_id, company, title, start_date, end_date, is_current, responsibilities, sort_order
@@ -455,11 +503,15 @@ begin
     raise exception 'UNAUTHORIZED';
   end if;
 
+  if p_items is null or jsonb_typeof(p_items) <> 'array' then
+    raise exception 'INVALID_ITEMS_PAYLOAD';
+  end if;
+
   perform pg_advisory_xact_lock(hashtext(v_user_id::text), hashtext('educations'));
 
   delete from public.educations where user_id = v_user_id;
 
-  if jsonb_typeof(p_items) = 'array' and jsonb_array_length(p_items) > 0 then
+  if jsonb_array_length(p_items) > 0 then
     return query
     insert into public.educations (
       user_id, institution, degree, field_of_study, start_date, end_date, description, sort_order
@@ -492,11 +544,15 @@ begin
     raise exception 'UNAUTHORIZED';
   end if;
 
+  if p_items is null or jsonb_typeof(p_items) <> 'array' then
+    raise exception 'INVALID_ITEMS_PAYLOAD';
+  end if;
+
   perform pg_advisory_xact_lock(hashtext(v_user_id::text), hashtext('skills'));
 
   delete from public.skills where user_id = v_user_id;
 
-  if jsonb_typeof(p_items) = 'array' and jsonb_array_length(p_items) > 0 then
+  if jsonb_array_length(p_items) > 0 then
     return query
     insert into public.skills (user_id, name, category, sort_order)
     select
@@ -523,11 +579,15 @@ begin
     raise exception 'UNAUTHORIZED';
   end if;
 
+  if p_items is null or jsonb_typeof(p_items) <> 'array' then
+    raise exception 'INVALID_ITEMS_PAYLOAD';
+  end if;
+
   perform pg_advisory_xact_lock(hashtext(v_user_id::text), hashtext('projects'));
 
   delete from public.projects where user_id = v_user_id;
 
-  if jsonb_typeof(p_items) = 'array' and jsonb_array_length(p_items) > 0 then
+  if jsonb_array_length(p_items) > 0 then
     return query
     insert into public.projects (
       user_id, name, description, url, start_date, end_date, technologies, sort_order
@@ -567,11 +627,15 @@ begin
     raise exception 'UNAUTHORIZED';
   end if;
 
+  if p_items is null or jsonb_typeof(p_items) <> 'array' then
+    raise exception 'INVALID_ITEMS_PAYLOAD';
+  end if;
+
   perform pg_advisory_xact_lock(hashtext(v_user_id::text), hashtext('certifications'));
 
   delete from public.certifications where user_id = v_user_id;
 
-  if jsonb_typeof(p_items) = 'array' and jsonb_array_length(p_items) > 0 then
+  if jsonb_array_length(p_items) > 0 then
     return query
     insert into public.certifications (
       user_id, name, issuer, issue_date, expiry_date, credential_url, sort_order

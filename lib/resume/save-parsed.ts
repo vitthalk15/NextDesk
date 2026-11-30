@@ -1,6 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js"
 import type { Database, Json } from "@/lib/database.types"
-import type { ParsedResumeOutput } from "@/lib/resume/schema"
+import {
+  parsedResumeSchema,
+  type ParsedResumeOutput,
+} from "@/lib/resume/schema"
 
 interface PersistParsedResumeParams {
   supabase: SupabaseClient<Database>
@@ -33,6 +36,16 @@ function dedupeSkills(skills: ParsedResumeOutput["skills"]) {
     }))
 }
 
+export class ResumeImportError extends Error {
+  readonly retryable: boolean
+
+  constructor(message: string, retryable: boolean) {
+    super(message)
+    this.name = "ResumeImportError"
+    this.retryable = retryable
+  }
+}
+
 export async function saveParsedResumeData({
   supabase,
   resumeId,
@@ -42,7 +55,19 @@ export async function saveParsedResumeData({
   fallbackEmail,
   fallbackFullName,
 }: PersistParsedResumeParams): Promise<void> {
-  const { personal_info: info } = parsed
+  const validatedParsed = parsedResumeSchema.safeParse(parsed)
+  if (!validatedParsed.success) {
+    const firstIssue = validatedParsed.error.issues[0]
+    throw new ResumeImportError(
+      firstIssue
+        ? `Resume data failed import validation (${firstIssue.path.join(".")}: ${firstIssue.message}).`
+        : "Resume data failed import validation.",
+      false
+    )
+  }
+
+  const normalized = validatedParsed.data
+  const { personal_info: info } = normalized
 
   const profilePayload = {
     full_name: cleanText(info.full_name) ?? cleanText(fallbackFullName),
@@ -50,7 +75,7 @@ export async function saveParsedResumeData({
     phone: cleanText(info.phone),
     location: cleanText(info.location),
     headline: cleanText(info.headline),
-    professional_summary: cleanText(parsed.professional_summary),
+    professional_summary: cleanText(normalized.professional_summary),
     linkedin_url: cleanText(info.linkedin_url),
     github_url: cleanText(info.github_url),
     website_url: cleanText(info.website_url),
@@ -60,21 +85,23 @@ export async function saveParsedResumeData({
     })),
   }
 
-  const skillsPayload = dedupeSkills(parsed.skills)
+  const skillsPayload = dedupeSkills(normalized.skills)
 
-  const workExperiencesPayload = parsed.work_experiences.map((exp, index) => ({
-    company: exp.company.trim(),
-    title: exp.title.trim(),
-    start_date: cleanText(exp.start_date),
-    end_date: exp.is_current ? null : cleanText(exp.end_date),
-    is_current: exp.is_current,
-    responsibilities: exp.responsibilities
-      .map((r) => r.trim())
-      .filter(Boolean),
-    sort_order: index,
-  }))
+  const workExperiencesPayload = normalized.work_experiences.map(
+    (exp, index) => ({
+      company: exp.company.trim(),
+      title: exp.title.trim(),
+      start_date: cleanText(exp.start_date),
+      end_date: exp.is_current ? null : cleanText(exp.end_date),
+      is_current: exp.is_current,
+      responsibilities: exp.responsibilities
+        .map((r) => r.trim())
+        .filter(Boolean),
+      sort_order: index,
+    })
+  )
 
-  const educationsPayload = parsed.educations.map((edu, index) => ({
+  const educationsPayload = normalized.educations.map((edu, index) => ({
     institution: edu.institution.trim(),
     degree: cleanText(edu.degree),
     field_of_study: cleanText(edu.field_of_study),
@@ -84,7 +111,7 @@ export async function saveParsedResumeData({
     sort_order: index,
   }))
 
-  const projectsPayload = parsed.projects.map((proj, index) => ({
+  const projectsPayload = normalized.projects.map((proj, index) => ({
     name: proj.name.trim(),
     description: cleanText(proj.description),
     url: cleanText(proj.url),
@@ -94,20 +121,22 @@ export async function saveParsedResumeData({
     sort_order: index,
   }))
 
-  const certificationsPayload = parsed.certifications.map((cert, index) => ({
-    name: cert.name.trim(),
-    issuer: cleanText(cert.issuer),
-    issue_date: cleanText(cert.issue_date),
-    expiry_date: cleanText(cert.expiry_date),
-    credential_url: cleanText(cert.credential_url),
-    sort_order: index,
-  }))
+  const certificationsPayload = normalized.certifications.map(
+    (cert, index) => ({
+      name: cert.name.trim(),
+      issuer: cleanText(cert.issuer),
+      issue_date: cleanText(cert.issue_date),
+      expiry_date: cleanText(cert.expiry_date),
+      credential_url: cleanText(cert.credential_url),
+      sort_order: index,
+    })
+  )
 
   const { error } = await supabase.rpc("save_parsed_resume_import", {
     p_resume_id: resumeId,
     p_attempt_token: attemptToken,
     p_raw_text: rawText,
-    p_parsed_data: parsed as unknown as Json,
+    p_parsed_data: normalized as unknown as Json,
     p_profile: profilePayload as unknown as Json,
     p_skills: skillsPayload as unknown as Json,
     p_work_experiences: workExperiencesPayload as unknown as Json,
@@ -118,10 +147,20 @@ export async function saveParsedResumeData({
 
   if (error) {
     if (error.message.includes("STALE_PARSE_ATTEMPT")) {
-      throw new Error(
-        "A newer resume parsing attempt superseded this one. Please refresh to view the latest status."
+      throw new ResumeImportError(
+        "This resume parsing attempt expired or was superseded by a newer attempt. Please refresh to view the latest status.",
+        false
       )
     }
-    throw new Error(`Failed saving parsed resume data: ${error.message}`)
+    if (error.message.includes("PROFILE_MODIFIED_CONCURRENTLY")) {
+      throw new ResumeImportError(
+        "Your profile was updated manually while this resume was being parsed, so your manual edits were preserved. Retry parsing if you still want to apply the extracted resume.",
+        true
+      )
+    }
+    throw new ResumeImportError(
+      `Failed saving parsed resume data: ${error.message}`,
+      true
+    )
   }
 }

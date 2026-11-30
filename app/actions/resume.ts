@@ -10,10 +10,15 @@ import {
   validateUploadedResumeFile,
   type SupportedResumeMime,
 } from "@/lib/resume/extract-text"
-import { parseResumeWithGemini } from "@/lib/resume/parse-resume"
-import { saveParsedResumeData } from "@/lib/resume/save-parsed"
+import { parseResumeWithGemini, ResumeParseError } from "@/lib/resume/parse-resume"
+import {
+  ResumeImportError,
+  saveParsedResumeData,
+} from "@/lib/resume/save-parsed"
 import { createClient } from "@/lib/supabase/server"
 import { getUserResumes } from "@/lib/supabase/queries/resume"
+import type { SupabaseClient } from "@supabase/supabase-js"
+import type { Database } from "@/lib/database.types"
 
 const PARSE_LEASE_SECONDS = 120
 
@@ -32,6 +37,19 @@ export interface UploadResumeFailureData {
   fileName?: string
   retryable: boolean
   inProgress?: boolean
+  leaseExpiresAt?: string
+  stateUnconfirmed?: boolean
+}
+
+export interface ResumeParseStatusData {
+  resumeId: string
+  fileName: string
+  parseStatus: "pending" | "parsed" | "failed"
+  parseError: string | null
+  leaseExpiresAt: string | null
+  leaseActive: boolean
+  onboardingCompleted: boolean
+  parsedSummary?: UploadResumeSuccessData
 }
 
 export interface ResumesPayload {
@@ -76,6 +94,174 @@ function isStorageNotFoundError(message: string): boolean {
   )
 }
 
+async function cleanupStagedStorageObject(
+  supabase: SupabaseClient<Database>,
+  storagePath: string
+): Promise<string | null> {
+  const { error } = await supabase.storage.from("resumes").remove([storagePath])
+  if (error && !isStorageNotFoundError(error.message)) {
+    console.error(
+      `Failed cleaning up staged resume upload (${storagePath}):`,
+      error.message
+    )
+    return error.message
+  }
+  return null
+}
+
+async function persistExtractedText({
+  supabase,
+  resumeId,
+  attemptToken,
+  rawText,
+}: {
+  supabase: SupabaseClient<Database>
+  resumeId: string
+  attemptToken: string
+  rawText: string
+}): Promise<void> {
+  const { data, error } = await supabase.rpc("save_resume_extracted_text", {
+    p_resume_id: resumeId,
+    p_attempt_token: attemptToken,
+    p_raw_text: rawText,
+  })
+
+  if (error) {
+    throw new ResumeImportError(
+      `Failed to save extracted resume text before parsing: ${error.message}`,
+      true
+    )
+  }
+
+  if (data !== true) {
+    throw new ResumeImportError(
+      "This resume parsing attempt expired or was superseded before AI parsing could start. Please refresh to check the latest status.",
+      false
+    )
+  }
+}
+
+async function markParseAttemptFailed({
+  supabase,
+  resumeId,
+  attemptToken,
+  errorMessage,
+}: {
+  supabase: SupabaseClient<Database>
+  resumeId: string
+  attemptToken: string
+  errorMessage: string
+}): Promise<{ confirmed: boolean; staleOrNotPending: boolean }> {
+  // Attempt once; if a transient RPC error occurs, retry once safely scoped by attemptToken
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const { data, error } = await supabase.rpc("fail_resume_parse_attempt", {
+      p_resume_id: resumeId,
+      p_attempt_token: attemptToken,
+      p_error: errorMessage,
+    })
+
+    if (!error) {
+      return {
+        confirmed: data === true,
+        staleOrNotPending: data !== true,
+      }
+    }
+
+    console.error(
+      `fail_resume_parse_attempt failed (try ${attempt + 1}) for resume ${resumeId}:`,
+      error.message
+    )
+  }
+
+  return {
+    confirmed: false,
+    staleOrNotPending: false,
+  }
+}
+
+async function handleParseFailure({
+  supabase,
+  resumeId,
+  fileName,
+  attemptToken,
+  err,
+}: {
+  supabase: SupabaseClient<Database>
+  resumeId: string
+  fileName: string
+  attemptToken: string
+  err: unknown
+}): Promise<{ success: false; error: string; data: UploadResumeFailureData }> {
+  const rawMessage =
+    err instanceof Error ? err.message : "Resume parsing failed. Please retry."
+
+  const rawRetryable =
+    err instanceof ResumeParseError
+      ? err.retryable
+      : err instanceof ResumeImportError
+        ? err.retryable
+        : true
+
+  const failUpdate = await markParseAttemptFailed({
+    supabase,
+    resumeId,
+    attemptToken,
+    errorMessage: rawMessage,
+  })
+
+  revalidatePath("/dashboard/resume")
+
+  if (!failUpdate.confirmed) {
+    const clarification = failUpdate.staleOrNotPending
+      ? "A newer parse attempt or status update is already active. Please refresh and wait for the current status to resolve."
+      : "The parse failure status could not be confirmed yet. Please refresh and wait for the existing processing lease to resolve before retrying."
+
+    return {
+      success: false,
+      error: `${rawMessage} ${clarification}`,
+      data: {
+        resumeId,
+        fileName,
+        retryable: false,
+        stateUnconfirmed: true,
+      },
+    }
+  }
+
+  return {
+    success: false,
+    error: rawMessage,
+    data: {
+      resumeId,
+      fileName,
+      retryable: rawRetryable,
+    },
+  }
+}
+
+function buildParsedSummary(
+  resumeId: string,
+  fileName: string,
+  parsedData: unknown
+): UploadResumeSuccessData {
+  const record =
+    parsedData && typeof parsedData === "object" && !Array.isArray(parsedData)
+      ? (parsedData as Record<string, unknown>)
+      : {}
+  const len = (key: string) =>
+    Array.isArray(record[key]) ? (record[key] as unknown[]).length : 0
+
+  return {
+    resumeId,
+    fileName,
+    skillsCount: len("skills"),
+    workExperiencesCount: len("work_experiences"),
+    educationsCount: len("educations"),
+    projectsCount: len("projects"),
+    certificationsCount: len("certifications"),
+  }
+}
+
 export async function uploadAndParseResume(
   formData: FormData
 ): Promise<
@@ -92,32 +278,6 @@ export async function uploadAndParseResume(
     return {
       success: false,
       error: "Unauthorized. Please sign in and try again.",
-    }
-  }
-
-  // Prevent concurrent active parse spam per user before accepting upload
-  const nowIso = new Date().toISOString()
-  const { data: activeParse } = await supabase
-    .from("resumes")
-    .select("id, file_name")
-    .eq("user_id", user.id)
-    .is("deleted_at", null)
-    .eq("parse_status", "pending")
-    .not("parse_attempt_token", "is", null)
-    .gte("parse_lease_expires_at", nowIso)
-    .limit(1)
-    .maybeSingle()
-
-  if (activeParse) {
-    return {
-      success: false,
-      error: `"${activeParse.file_name}" is currently being parsed. Please wait for it to finish.`,
-      data: {
-        resumeId: activeParse.id,
-        fileName: activeParse.file_name,
-        retryable: false,
-        inProgress: true,
-      },
     }
   }
 
@@ -153,51 +313,71 @@ export async function uploadAndParseResume(
     }
   }
 
+  // 2. Atomically admit upload and establish processing lease under per-user lock
   const attemptToken = randomUUID()
-  const leaseExpiresAt = new Date(
-    Date.now() + PARSE_LEASE_SECONDS * 1000
-  ).toISOString()
+  const { data: admitRows, error: admitError } = await supabase.rpc(
+    "admit_resume_upload",
+    {
+      p_file_name: rawFile.name,
+      p_storage_path: storagePath,
+      p_file_size: rawFile.size,
+      p_mime_type: mimeType,
+      p_attempt_token: attemptToken,
+      p_lease_seconds: PARSE_LEASE_SECONDS,
+    }
+  )
 
-  // 2. Create resume metadata record with attempt token & lease
-  const { data: resumeRow, error: insertError } = await supabase
-    .from("resumes")
-    .insert({
-      user_id: user.id,
-      file_name: rawFile.name,
-      storage_path: storagePath,
-      file_size: rawFile.size,
-      mime_type: mimeType,
-      parse_status: "pending",
-      parse_attempt_token: attemptToken,
-      parse_lease_expires_at: leaseExpiresAt,
-      is_primary: false,
-    })
-    .select("id, file_name")
-    .single()
-
-  if (insertError || !resumeRow) {
-    await supabase.storage.from("resumes").remove([storagePath])
+  const admitted = admitRows?.[0]
+  if (admitError || !admitted) {
+    const cleanupError = await cleanupStagedStorageObject(supabase, storagePath)
+    const baseError =
+      admitError?.message ?? "Failed to create resume metadata record."
     return {
       success: false,
-      error: insertError?.message ?? "Failed to create resume metadata record.",
+      error: cleanupError
+        ? `${baseError} Temporary storage cleanup also failed: ${cleanupError}`
+        : baseError,
     }
   }
 
-  // 3. Extract text -> Parse with Gemini -> Atomic DB import
+  if (!admitted.admitted || !admitted.resume_id) {
+    const cleanupError = await cleanupStagedStorageObject(supabase, storagePath)
+    const activeName = admitted.active_file_name ?? "Another resume"
+    const baseMessage = `"${activeName}" is currently being parsed. Please wait for it to finish.`
+    return {
+      success: false,
+      error: cleanupError
+        ? `${baseMessage} (Warning: temporary staged file cleanup failed: ${cleanupError})`
+        : baseMessage,
+      data: {
+        resumeId: admitted.active_resume_id ?? undefined,
+        fileName: admitted.active_file_name ?? undefined,
+        retryable: false,
+        inProgress: true,
+        leaseExpiresAt: admitted.active_lease_expires_at ?? undefined,
+      },
+    }
+  }
+
+  const resumeId = admitted.resume_id
+  const resumeFileName = admitted.file_name || rawFile.name
+
+  // 3. Extract text -> Confirm DB persistence -> Parse with Gemini -> Atomic DB import
   try {
     const rawText = await extractTextFromResume(buffer, mimeType)
 
-    await supabase.rpc("save_resume_extracted_text", {
-      p_resume_id: resumeRow.id,
-      p_attempt_token: attemptToken,
-      p_raw_text: rawText,
+    await persistExtractedText({
+      supabase,
+      resumeId,
+      attemptToken,
+      rawText,
     })
 
     const parsed = await parseResumeWithGemini(rawText)
 
     await saveParsedResumeData({
       supabase,
-      resumeId: resumeRow.id,
+      resumeId,
       attemptToken,
       rawText,
       parsed,
@@ -210,8 +390,8 @@ export async function uploadAndParseResume(
     return {
       success: true,
       data: {
-        resumeId: resumeRow.id,
-        fileName: resumeRow.file_name,
+        resumeId,
+        fileName: resumeFileName,
         skillsCount: parsed.skills.length,
         workExperiencesCount: parsed.work_experiences.length,
         educationsCount: parsed.educations.length,
@@ -220,28 +400,13 @@ export async function uploadAndParseResume(
       },
     }
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Resume parsing failed. Please retry."
-
-    await supabase.rpc("fail_resume_parse_attempt", {
-      p_resume_id: resumeRow.id,
-      p_attempt_token: attemptToken,
-      p_error: message,
+    return handleParseFailure({
+      supabase,
+      resumeId,
+      fileName: resumeFileName,
+      attemptToken,
+      err,
     })
-
-    revalidatePath("/dashboard/resume")
-
-    return {
-      success: false,
-      error: message,
-      data: {
-        resumeId: resumeRow.id,
-        fileName: resumeRow.file_name,
-        retryable: true,
-      },
-    }
   }
 }
 
@@ -276,18 +441,35 @@ export async function retryParseResume(
 
   if (claimError) {
     const msg = claimError.message
-    if (msg.includes("PARSE_ALREADY_IN_PROGRESS")) {
+    if (
+      msg.includes("PARSE_ALREADY_IN_PROGRESS") ||
+      msg.includes("USER_PARSE_LIMIT_REACHED")
+    ) {
+      const nowIso = new Date().toISOString()
+      const { data: activeRow } = await supabase
+        .from("resumes")
+        .select("id, file_name, parse_lease_expires_at")
+        .eq("user_id", user.id)
+        .is("deleted_at", null)
+        .eq("parse_status", "pending")
+        .not("parse_attempt_token", "is", null)
+        .gte("parse_lease_expires_at", nowIso)
+        .order("parse_lease_expires_at", { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
       return {
         success: false,
-        error: "Parsing is already in progress for this resume. Please wait.",
-        data: { resumeId, retryable: false, inProgress: true },
-      }
-    }
-    if (msg.includes("USER_PARSE_LIMIT_REACHED")) {
-      return {
-        success: false,
-        error: "Another resume is currently parsing. Please wait for it to finish.",
-        data: { resumeId, retryable: true },
+        error: msg.includes("PARSE_ALREADY_IN_PROGRESS")
+          ? "Parsing is already in progress for this resume. Please wait."
+          : "Another resume is currently parsing. Please wait for it to finish.",
+        data: {
+          resumeId: activeRow?.id ?? resumeId,
+          fileName: activeRow?.file_name,
+          retryable: false,
+          inProgress: true,
+          leaseExpiresAt: activeRow?.parse_lease_expires_at ?? undefined,
+        },
       }
     }
     if (msg.includes("RESUME_ALREADY_PARSED")) {
@@ -322,9 +504,10 @@ export async function retryParseResume(
         .download(claimed.storage_path)
 
       if (downloadError || !blob) {
-        throw new Error(
+        throw new ResumeImportError(
           downloadError?.message ??
-            "Could not retrieve uploaded resume file from storage."
+            "Could not retrieve uploaded resume file from storage.",
+          true
         )
       }
 
@@ -333,10 +516,11 @@ export async function retryParseResume(
         claimed.mime_type === DOCX_MIME ? DOCX_MIME : PDF_MIME
       rawText = await extractTextFromResume(buffer, mimeType)
 
-      await supabase.rpc("save_resume_extracted_text", {
-        p_resume_id: claimed.id,
-        p_attempt_token: attemptToken,
-        p_raw_text: rawText,
+      await persistExtractedText({
+        supabase,
+        resumeId: claimed.id,
+        attemptToken,
+        rawText,
       })
     }
 
@@ -367,28 +551,93 @@ export async function retryParseResume(
       },
     }
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Resume parsing failed. Please retry."
-
-    await supabase.rpc("fail_resume_parse_attempt", {
-      p_resume_id: claimed.id,
-      p_attempt_token: attemptToken,
-      p_error: message,
+    return handleParseFailure({
+      supabase,
+      resumeId: claimed.id,
+      fileName: claimed.file_name,
+      attemptToken,
+      err,
     })
+  }
+}
 
-    revalidatePath("/dashboard/resume")
+export async function getResumeParseStatus(
+  resumeId: string
+): Promise<ActionResponse<ResumeParseStatusData> & { notFound?: boolean }> {
+  const supabase = await createClient()
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser()
 
+  if (authError || !user) {
+    return { success: false, error: "Unauthorized." }
+  }
+
+  const [resumeRes, profileRes] = await Promise.all([
+    supabase
+      .from("resumes")
+      .select(
+        "id, file_name, parse_status, parse_error, parse_attempt_token, parse_lease_expires_at, parsed_data"
+      )
+      .eq("id", resumeId)
+      .eq("user_id", user.id)
+      .is("deleted_at", null)
+      .maybeSingle(),
+    supabase
+      .from("profiles")
+      .select("onboarding_completed_at")
+      .eq("id", user.id)
+      .maybeSingle(),
+  ])
+
+  if (resumeRes.error || profileRes.error) {
     return {
       success: false,
-      error: message,
-      data: {
-        resumeId: claimed.id,
-        fileName: claimed.file_name,
-        retryable: true,
-      },
+      error:
+        resumeRes.error?.message ??
+        profileRes.error?.message ??
+        "Could not fetch resume parse status.",
     }
+  }
+
+  const row = resumeRes.data
+  if (!row) {
+    return {
+      success: false,
+      notFound: true,
+      error: "Resume attempt not found or no longer active.",
+    }
+  }
+
+  const parseStatus =
+    row.parse_status === "parsed" || row.parse_status === "failed"
+      ? row.parse_status
+      : "pending"
+
+  const leaseExpiryMs = row.parse_lease_expires_at
+    ? Date.parse(row.parse_lease_expires_at)
+    : 0
+  const leaseActive =
+    parseStatus === "pending" &&
+    Boolean(row.parse_attempt_token) &&
+    leaseExpiryMs > Date.now()
+
+  return {
+    success: true,
+    data: {
+      resumeId: row.id,
+      fileName: row.file_name,
+      parseStatus,
+      parseError: row.parse_error,
+      leaseExpiresAt: row.parse_lease_expires_at,
+      leaseActive,
+      onboardingCompleted: Boolean(profileRes.data?.onboarding_completed_at),
+      parsedSummary:
+        parseStatus === "parsed"
+          ? buildParsedSummary(row.id, row.file_name, row.parsed_data)
+          : undefined,
+    },
   }
 }
 
