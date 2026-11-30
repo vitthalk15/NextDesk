@@ -1,5 +1,14 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Environment Variables
+
+Copy `.env.example` to `.env.local` and configure:
+
+- `NEXT_PUBLIC_SUPABASE_URL` — Your Supabase project URL
+- `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — Your Supabase publishable key
+- `GOOGLE_GENERATIVE_AI_API_KEY` — Server-only Google Gemini API key for AI resume parsing
+- `GEMINI_MODEL` — Optional Gemini model override (defaults to `gemini-3.1-flash-lite`)
+
 ## Getting Started
 
 First, run the development server:
