@@ -49,6 +49,17 @@ export interface JobSearchSignals {
   preferredLocation: string
   jobType: string
   yearsOfExperience: number
+  summary?: string
+  educationKeywords?: string[]
+  certifications?: string[]
+}
+
+export interface JobPlatformCacheRecord {
+  user_id: string
+  platform: JobPlatform
+  last_fetched_at: string
+  profile_updated_at: string
+  result_count: number
 }
 
 export interface JobSearchOverrides {

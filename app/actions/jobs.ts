@@ -26,9 +26,16 @@ import { createClient } from "@/lib/supabase/server"
 import {
   buildRecentActivity,
   getCachedUserJobs,
+  getPlatformCacheMetadata,
   partitionPlatformsByCacheFreshness,
+  upsertPlatformCacheMetadata,
 } from "@/lib/supabase/queries/jobs"
 import { getUserFullProfile } from "@/lib/supabase/queries/profile"
+
+const inFlightUserFetches = new Map<
+  string,
+  Promise<ActionResponse<JobsPagePayload> & { unauthorized?: boolean }>
+>()
 
 const platformsSchema = z
   .array(z.enum(JOB_PLATFORMS))
@@ -126,6 +133,44 @@ export async function getJobsPageData(options?: {
   const selectedPlatforms = Array.from(new Set(parsedPlatforms.data))
   const parsedOverrides = overridesSchema.safeParse(options?.overrides)
   const overrides = parsedOverrides.success ? parsedOverrides.data : undefined
+  const flightKey = `${user.id}:${[...selectedPlatforms].sort().join(",")}:${Boolean(options?.forceRefresh)}:${JSON.stringify(overrides ?? {})}`
+
+  const existingFlight = inFlightUserFetches.get(flightKey)
+  if (existingFlight) {
+    return existingFlight
+  }
+
+  const workPromise = executeGetJobsPageData({
+    supabase,
+    userId: user.id,
+    profileData,
+    selectedPlatforms,
+    overrides,
+    forceRefresh: Boolean(options?.forceRefresh),
+  }).finally(() => {
+    inFlightUserFetches.delete(flightKey)
+  })
+
+  inFlightUserFetches.set(flightKey, workPromise)
+  return workPromise
+}
+
+async function executeGetJobsPageData(params: {
+  supabase: Awaited<ReturnType<typeof createClient>>
+  userId: string
+  profileData: FullProfileData
+  selectedPlatforms: JobPlatform[]
+  overrides?: JobSearchOverrides
+  forceRefresh: boolean
+}): Promise<ActionResponse<JobsPagePayload> & { unauthorized?: boolean }> {
+  const {
+    supabase,
+    userId,
+    profileData,
+    selectedPlatforms,
+    overrides,
+    forceRefresh,
+  } = params
   const signals = extractJobSearchSignals(profileData, overrides)
 
   const queries: Record<string, string> = {}
@@ -133,16 +178,20 @@ export async function getJobsPageData(options?: {
     queries[platform] = buildPlatformSearchQuery(platform, signals)
   }
 
-  // 1. Check Supabase cache first (6-hour TTL)
-  const cachedRes = await getCachedUserJobs(supabase, user.id)
+  // 1. Check Supabase cache first (6-hour TTL + profile freshness)
+  const [cachedRes, platformCaches] = await Promise.all([
+    getCachedUserJobs(supabase, userId),
+    getPlatformCacheMetadata(supabase, userId),
+  ])
   const tableMissingWarning = !cachedRes.ok ? cachedRes.error : undefined
   const allCachedJobs = cachedRes.ok ? cachedRes.jobs : []
   const { stalePlatforms, latestFetchedAt } =
-    partitionPlatformsByCacheFreshness(allCachedJobs, selectedPlatforms)
+    partitionPlatformsByCacheFreshness(allCachedJobs, selectedPlatforms, Date.now(), {
+      platformCaches,
+      profileUpdatedAt: profileData.profile.updated_at,
+    })
 
-  const platformsToFetch = options?.forceRefresh
-    ? selectedPlatforms
-    : stalePlatforms
+  const platformsToFetch = forceRefresh ? selectedPlatforms : stalePlatforms
 
   // 2. If all selected platforms have cached jobs within the last 6 hours, return cache
   if (cachedRes.ok && platformsToFetch.length === 0) {
@@ -183,7 +232,7 @@ export async function getJobsPageData(options?: {
       const nowIso = new Date().toISOString()
       ephemeralJobs = braveResult.jobs.map((draft, idx) => ({
         id: `preview-${draft.platform}-${idx}`,
-        user_id: user.id,
+        user_id: userId,
         platform: draft.platform,
         title: draft.title,
         company: draft.company,
@@ -202,45 +251,52 @@ export async function getJobsPageData(options?: {
         fetched_at: nowIso,
         created_at: nowIso,
       }))
-    } else if (braveResult.jobs.length > 0) {
-      const existingByUrl = new Map(
-        allCachedJobs.map((j) => [j.job_url, j] as const)
-      )
+    } else {
       const nowIso = new Date().toISOString()
+      let persistenceFailed = false
 
-      const upsertRows = braveResult.jobs.map((draft) => {
-        const existing = existingByUrl.get(draft.job_url)
-        return {
-          user_id: user.id,
-          platform: draft.platform,
-          title: draft.title,
-          company: draft.company,
-          company_logo: draft.company_logo,
-          location: draft.location,
-          salary: draft.salary,
-          job_type: draft.job_type,
-          experience_level: draft.experience_level,
-          description: draft.description,
-          tags: draft.tags as unknown as Json,
-          match_score: draft.match_score,
-          job_url: draft.job_url,
-          source_url: draft.source_url,
-          applied_status: existing?.applied_status ?? "not_applied",
-          saved_status: existing?.saved_status ?? false,
-          fetched_at: nowIso,
+      if (braveResult.jobs.length > 0) {
+        const existingByUrl = new Map(
+          allCachedJobs.map((j) => [j.job_url, j] as const)
+        )
+
+        const upsertRows = braveResult.jobs.map((draft) => {
+          const existing = existingByUrl.get(draft.job_url)
+          return {
+            user_id: userId,
+            platform: draft.platform,
+            title: draft.title,
+            company: draft.company,
+            company_logo: draft.company_logo,
+            location: draft.location,
+            salary: draft.salary,
+            job_type: draft.job_type,
+            experience_level: draft.experience_level,
+            description: draft.description,
+            tags: draft.tags as unknown as Json,
+            match_score: draft.match_score,
+            job_url: draft.job_url,
+            source_url: draft.source_url,
+            applied_status: existing?.applied_status ?? "not_applied",
+            saved_status: existing?.saved_status ?? false,
+            fetched_at: nowIso,
+          }
+        })
+
+        const { error: upsertError } = await supabase
+          .from("jobs")
+          .upsert(upsertRows, { onConflict: "user_id,job_url" })
+
+        if (upsertError) {
+          persistenceFailed = true
+          console.error("Failed to upsert fetched jobs:", upsertError.message)
+          fetchWarning =
+            "Fetched live jobs, but could not persist updates to Supabase."
         }
-      })
+      }
 
-      const { error: upsertError } = await supabase
-        .from("jobs")
-        .upsert(upsertRows, { onConflict: "user_id,job_url" })
-
-      if (upsertError) {
-        console.error("Failed to upsert fetched jobs:", upsertError.message)
-        fetchWarning =
-          "Fetched live jobs, but could not persist updates to Supabase."
-      } else {
-        // Prune older un-saved, un-applied listings for refreshed platforms so fresh matches surface cleanly
+      if (!persistenceFailed) {
+        // Prune older un-saved, un-applied listings for successfully refreshed platforms
         const refreshedPlatforms = platformsToFetch.filter(
           (p) => !platformErrors[p]
         )
@@ -248,11 +304,30 @@ export async function getJobsPageData(options?: {
           await supabase
             .from("jobs")
             .delete()
-            .eq("user_id", user.id)
+            .eq("user_id", userId)
             .in("platform", refreshedPlatforms)
             .eq("saved_status", false)
             .eq("applied_status", "not_applied")
             .lt("fetched_at", nowIso)
+
+          const countByPlatform = new Map<JobPlatform, number>()
+          for (const job of braveResult.jobs) {
+            countByPlatform.set(
+              job.platform,
+              (countByPlatform.get(job.platform) ?? 0) + 1
+            )
+          }
+
+          await upsertPlatformCacheMetadata(
+            supabase,
+            refreshedPlatforms.map((platform) => ({
+              user_id: userId,
+              platform,
+              last_fetched_at: nowIso,
+              profile_updated_at: profileData.profile.updated_at,
+              result_count: countByPlatform.get(platform) ?? 0,
+            }))
+          )
         }
       }
     }
@@ -317,7 +392,10 @@ export async function getJobsPageData(options?: {
   }
 
   // Re-read authoritative jobs snapshot from Supabase
-  const refreshedRes = await getCachedUserJobs(supabase, user.id)
+  const [refreshedRes, latestPlatformCaches] = await Promise.all([
+    getCachedUserJobs(supabase, userId),
+    getPlatformCacheMetadata(supabase, userId),
+  ])
   if (!refreshedRes.ok) {
     return { success: false, error: refreshedRes.error }
   }
@@ -328,7 +406,12 @@ export async function getJobsPageData(options?: {
   )
   const latestMeta = partitionPlatformsByCacheFreshness(
     latestAll,
-    selectedPlatforms
+    selectedPlatforms,
+    Date.now(),
+    {
+      platformCaches: latestPlatformCaches,
+      profileUpdatedAt: profileData.profile.updated_at,
+    }
   )
 
   return {
@@ -380,7 +463,8 @@ export async function toggleSaveJob(
     .maybeSingle()
 
   if (error) {
-    return { success: false, error: error.message }
+    console.error("Failed to toggle saved job:", error.message)
+    return { success: false, error: "Could not update saved status. Please try again." }
   }
 
   if (!data) {
@@ -424,9 +508,12 @@ export async function updateJobAppliedStatus(
     .maybeSingle()
 
   if (error || !data) {
+    if (error) {
+      console.error("Failed to update job applied status:", error.message)
+    }
     return {
       success: false,
-      error: error?.message ?? "Could not update job application status.",
+      error: "Could not update job application status. Please try again.",
     }
   }
 

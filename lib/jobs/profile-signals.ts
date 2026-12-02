@@ -112,9 +112,16 @@ export function extractJobSearchSignals(
   profileData: FullProfileData,
   overrides?: JobSearchOverrides
 ): JobSearchSignals {
-  const skills = profileData.skills
-    .map((s) => s.name.trim())
-    .filter(Boolean)
+  const skillSeen = new Set<string>()
+  const skills: string[] = []
+  for (const s of profileData.skills) {
+    const trimmed = s.name.trim()
+    const key = trimmed.toLowerCase()
+    if (trimmed && !skillSeen.has(key)) {
+      skillSeen.add(key)
+      skills.push(trimmed)
+    }
+  }
 
   const projectTech = profileData.projects.flatMap((p) =>
     p.technologies.map((t) => t.trim()).filter(Boolean)
@@ -130,7 +137,10 @@ export function extractJobSearchSignals(
     }
   }
 
-  const latestTitle = profileData.workExperiences[0]?.title?.trim() ?? ""
+  const validExperiences = profileData.workExperiences.filter(
+    (w) => w.title.trim().length > 0 || w.company.trim().length > 0
+  )
+  const latestTitle = validExperiences[0]?.title?.trim() ?? ""
   const headlineRole = cleanHeadlineToRole(profileData.profile.headline)
   const inferredRole =
     overrides?.role?.trim() ||
@@ -142,21 +152,45 @@ export function extractJobSearchSignals(
   const experienceLevel = inferExperienceLevel(yearsOfExperience, inferredRole)
 
   const experienceSummary =
-    profileData.workExperiences.length > 0
-      ? `${yearsOfExperience > 0 ? `${yearsOfExperience}+ yrs · ` : ""}${profileData.workExperiences[0].title}${profileData.workExperiences[0].company ? ` at ${profileData.workExperiences[0].company}` : ""}`
+    validExperiences.length > 0
+      ? `${yearsOfExperience > 0 ? `${yearsOfExperience}+ yrs · ` : ""}${validExperiences[0].title}${validExperiences[0].company ? ` at ${validExperiences[0].company}` : ""}`
       : "No work history added"
 
-  const topEdu = profileData.educations[0]
+  const validEducations = profileData.educations.filter(
+    (e) =>
+      e.institution.trim().length > 0 &&
+      ((e.degree?.trim().length ?? 0) > 0 ||
+        (e.field_of_study?.trim().length ?? 0) > 0)
+  )
+  const topEdu = validEducations[0]
   const educationSummary = topEdu
     ? [topEdu.degree, topEdu.field_of_study, topEdu.institution]
         .filter((part) => Boolean(part?.trim()))
         .join(" · ")
     : "No education listed"
 
+  const educationKeywords = Array.from(
+    new Set(
+      validEducations
+        .flatMap((e) => [e.degree ?? "", e.field_of_study ?? ""])
+        .map((v) => v.trim())
+        .filter((v) => v.length >= 2)
+    )
+  )
+
+  const certifications = Array.from(
+    new Set(
+      profileData.certifications
+        .map((c) => c.name.trim())
+        .filter((v) => v.length >= 2)
+    )
+  )
+
   const rawLocation =
     overrides?.location?.trim() || profileData.profile.location.trim() || ""
 
   const jobType = overrides?.jobType?.trim() || "Full-time"
+  const summary = profileData.profile.professional_summary.trim()
 
   return {
     role: inferredRole,
@@ -168,6 +202,9 @@ export function extractJobSearchSignals(
     preferredLocation: rawLocation,
     jobType,
     yearsOfExperience,
+    summary: summary || undefined,
+    educationKeywords,
+    certifications,
   }
 }
 
@@ -272,10 +309,10 @@ export function buildPlatformSearchQuery(
     parts.push(jobTypeClean)
   }
 
-  // Only include location when explicitly provided on profile (not synthetic fallback)
+  // Include location (including explicit Remote preference) when provided on profile
   if (includeLocation) {
     const locTerm = extractPrimaryLocationTerm(signals.preferredLocation)
-    if (locTerm && locTerm.toLowerCase() !== "remote") {
+    if (locTerm) {
       parts.push(locTerm.includes(" ") ? `"${locTerm}"` : locTerm)
     }
   }
@@ -320,6 +357,18 @@ export function extractTagsFromText(
   return matched.slice(0, 5)
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function containsTerm(haystackLower: string, termLower: string): boolean {
+  if (!termLower) return false
+  if (termLower.length <= 3 && /^[a-z0-9]+$/i.test(termLower)) {
+    return new RegExp(`\\b${escapeRegex(termLower)}\\b`, "i").test(haystackLower)
+  }
+  return haystackLower.includes(termLower)
+}
+
 export function computeJobMatchScore(
   job: {
     title: string
@@ -334,39 +383,56 @@ export function computeJobMatchScore(
   const haystack = `${job.title} ${job.description} ${job.tags.join(" ")}`.toLowerCase()
   const titleLower = job.title.toLowerCase()
 
-  // 1. Skills & tech stack overlap (up to 45 pts)
+  // 1. Skills & tech stack overlap (up to 42 pts; 0 if profile has no skills)
   const techPool = signals.techStack.slice(0, 12)
-  let skillScore = 18
+  let skillScore = 0
   if (techPool.length > 0) {
     const matches = techPool.filter((skill) =>
-      haystack.includes(skill.toLowerCase())
+      containsTerm(haystack, skill.toLowerCase())
     ).length
     const ratio = matches / Math.min(techPool.length, 6)
-    skillScore = Math.round(12 + Math.min(1, ratio) * 33)
+    skillScore = Math.round(Math.min(1, ratio) * 42)
   }
 
-  // 2. Role & experience title alignment (up to 25 pts)
+  // 2. Role, title & summary alignment (up to 25 pts)
   const roleTokens = signals.role
     .toLowerCase()
     .split(/\s+/)
     .filter((w) => w.length > 2)
-  let roleScore = 10
+  let roleScore = 0
   if (roleTokens.length > 0) {
     const titleMatches = roleTokens.filter((token) =>
-      titleLower.includes(token)
+      containsTerm(titleLower, token)
     ).length
     const bodyMatches = roleTokens.filter((token) =>
-      haystack.includes(token)
+      containsTerm(haystack, token)
     ).length
     roleScore = Math.round(
-      8 +
-        (titleMatches / roleTokens.length) * 12 +
-        (bodyMatches / roleTokens.length) * 5
+      (titleMatches / roleTokens.length) * 16 +
+        (bodyMatches / roleTokens.length) * 6
     )
   }
 
-  // 3. Experience level alignment (up to 15 pts)
-  let expScore = 10
+  if (signals.summary) {
+    const summaryTokens = Array.from(
+      new Set(
+        signals.summary
+          .toLowerCase()
+          .replace(/[^a-z0-9\s+#.-]/g, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 5 && !STOP_ROLE_WORDS.has(w))
+      )
+    ).slice(0, 15)
+    if (summaryTokens.length > 0) {
+      const summaryHits = summaryTokens.filter((tok) =>
+        containsTerm(haystack, tok)
+      ).length
+      roleScore += Math.min(3, Math.round((summaryHits / Math.min(5, summaryTokens.length)) * 3))
+    }
+  }
+
+  // 3. Experience level alignment (up to 15 pts; neutral 5 if job didn't specify level)
+  let expScore = 0
   if (job.experienceLevel) {
     const jobExp = job.experienceLevel.toLowerCase()
     const userExp = signals.experienceLevel.toLowerCase()
@@ -374,37 +440,69 @@ export function computeJobMatchScore(
       expScore = 15
     } else if (
       (userExp.includes("senior") && jobExp.includes("mid")) ||
-      (userExp.includes("mid") && jobExp.includes("senior"))
+      (userExp.includes("mid") && jobExp.includes("senior")) ||
+      (userExp.includes("junior") && jobExp.includes("entry"))
     ) {
-      expScore = 11
-    } else if (userExp.includes("entry") && jobExp.includes("lead")) {
-      expScore = 5
+      expScore = 10
+    } else if (
+      (userExp.includes("entry") && jobExp.includes("lead")) ||
+      (userExp.includes("intern") && jobExp.includes("senior"))
+    ) {
+      expScore = 2
+    } else {
+      expScore = 6
     }
+  } else if (signals.yearsOfExperience > 0) {
+    expScore = 5
   }
 
   // 4. Location / remote alignment (up to 10 pts)
-  let locScore = 6
+  let locScore = 0
   const jobLoc = (job.location ?? "").toLowerCase()
   const prefLoc = signals.preferredLocation.toLowerCase()
   const prefCity = prefLoc.split(",")[0]?.trim() ?? ""
-  if (jobLoc.includes("remote") && (prefLoc.includes("remote") || !prefLoc)) {
-    locScore = 10
-  } else if (prefCity && jobLoc.includes(prefCity)) {
-    locScore = 10
-  } else if (jobLoc.includes("remote")) {
-    locScore = 8
+  if (jobLoc) {
+    if (prefCity && jobLoc.includes(prefCity)) {
+      locScore = 10
+    } else if (jobLoc.includes("remote") && prefLoc.includes("remote")) {
+      locScore = 10
+    } else if (jobLoc.includes("remote")) {
+      locScore = 7
+    } else if (prefLoc) {
+      locScore = 2
+    } else {
+      locScore = 4
+    }
   }
 
-  // 5. Job type & education signal (up to 5 pts)
-  let extraScore = 3
+  // 5. Education, certifications & job type (up to 8 pts)
+  let extraScore = 0
   if (
     job.jobType &&
     signals.jobType &&
     job.jobType.toLowerCase() === signals.jobType.toLowerCase()
   ) {
-    extraScore += 2
+    extraScore += 3
+  }
+
+  const eduTerms = signals.educationKeywords ?? []
+  if (eduTerms.length > 0) {
+    const hasEduMatch =
+      eduTerms.some((term) => containsTerm(haystack, term.toLowerCase())) ||
+      /\b(bachelor|master|b\.?s\.?|m\.?s\.?|degree|computer science|engineering)\b/i.test(
+        haystack
+      )
+    if (hasEduMatch) extraScore += 3
+  }
+
+  const certs = signals.certifications ?? []
+  if (certs.length > 0) {
+    const hasCertMatch = certs.some((c) =>
+      containsTerm(haystack, c.toLowerCase())
+    )
+    if (hasCertMatch) extraScore += 2
   }
 
   const total = skillScore + roleScore + expScore + locScore + extraScore
-  return Math.max(35, Math.min(98, total))
+  return Math.max(0, Math.min(100, Math.round(total)))
 }

@@ -4,6 +4,7 @@ import { isJobPlatform } from "@/lib/jobs/platforms"
 import type {
   AppliedStatus,
   JobPlatform,
+  JobPlatformCacheRecord,
   JobRecord,
   RecentActivityItem,
 } from "@/lib/jobs/types"
@@ -90,10 +91,52 @@ export async function getCachedUserJobs(
   }
 }
 
+export async function getPlatformCacheMetadata(
+  supabase: SupabaseClient<Database>,
+  userId: string
+): Promise<JobPlatformCacheRecord[]> {
+  const { data, error } = await supabase
+    .from("job_platform_caches")
+    .select("*")
+    .eq("user_id", userId)
+
+  if (error || !data) {
+    return []
+  }
+
+  return data
+    .filter((row) => isJobPlatform(row.platform))
+    .map((row) => ({
+      user_id: row.user_id,
+      platform: row.platform as JobPlatform,
+      last_fetched_at: row.last_fetched_at,
+      profile_updated_at: row.profile_updated_at,
+      result_count: row.result_count,
+    }))
+}
+
+export async function upsertPlatformCacheMetadata(
+  supabase: SupabaseClient<Database>,
+  entries: JobPlatformCacheRecord[]
+): Promise<void> {
+  if (entries.length === 0) return
+  const { error } = await supabase
+    .from("job_platform_caches")
+    .upsert(entries, { onConflict: "user_id,platform" })
+
+  if (error) {
+    console.warn("Could not persist job platform cache metadata:", error.message)
+  }
+}
+
 export function partitionPlatformsByCacheFreshness(
   cachedJobs: JobRecord[],
   selectedPlatforms: JobPlatform[],
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  options?: {
+    platformCaches?: JobPlatformCacheRecord[]
+    profileUpdatedAt?: string
+  }
 ): {
   freshPlatforms: JobPlatform[]
   stalePlatforms: JobPlatform[]
@@ -102,6 +145,7 @@ export function partitionPlatformsByCacheFreshness(
 } {
   const latestMsByPlatform = new Map<JobPlatform, number>()
   const lastFetchedByPlatform: Partial<Record<JobPlatform, string>> = {}
+  const cacheProfileByPlatform = new Map<JobPlatform, string>()
   let latestOverallMs = 0
   let latestFetchedAt: string | null = null
 
@@ -121,12 +165,35 @@ export function partitionPlatformsByCacheFreshness(
     }
   }
 
+  for (const cacheRow of options?.platformCaches ?? []) {
+    const ms = Date.parse(cacheRow.last_fetched_at)
+    if (Number.isNaN(ms)) continue
+    cacheProfileByPlatform.set(cacheRow.platform, cacheRow.profile_updated_at)
+
+    const currentBest = latestMsByPlatform.get(cacheRow.platform) ?? 0
+    if (ms >= currentBest) {
+      latestMsByPlatform.set(cacheRow.platform, ms)
+      lastFetchedByPlatform[cacheRow.platform] = cacheRow.last_fetched_at
+    }
+    if (ms > latestOverallMs) {
+      latestOverallMs = ms
+      latestFetchedAt = cacheRow.last_fetched_at
+    }
+  }
+
   const freshPlatforms: JobPlatform[] = []
   const stalePlatforms: JobPlatform[] = []
+  const currentProfileUpdatedAt = options?.profileUpdatedAt
 
   for (const platform of selectedPlatforms) {
     const fetchedMs = latestMsByPlatform.get(platform)
-    if (fetchedMs && nowMs - fetchedMs < JOBS_CACHE_TTL_MS) {
+    const cachedProfileVersion = cacheProfileByPlatform.get(platform)
+    const profileChanged =
+      Boolean(currentProfileUpdatedAt) &&
+      cachedProfileVersion !== undefined &&
+      cachedProfileVersion !== currentProfileUpdatedAt
+
+    if (fetchedMs && !profileChanged && nowMs - fetchedMs < JOBS_CACHE_TTL_MS) {
       freshPlatforms.push(platform)
     } else {
       stalePlatforms.push(platform)
@@ -204,6 +271,10 @@ export function buildRecentActivity(params: {
   })
 
   return items
-    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+    .sort((a, b) => {
+      const aMs = Date.parse(a.timestamp)
+      const bMs = Date.parse(b.timestamp)
+      return (Number.isNaN(bMs) ? 0 : bMs) - (Number.isNaN(aMs) ? 0 : aMs)
+    })
     .slice(0, 5)
 }

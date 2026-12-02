@@ -33,8 +33,9 @@ export function JobsWelcomeBanner({
   isRefreshing,
   onRefresh,
 }: JobsWelcomeBannerProps) {
-  const syncedLabel = lastFetchedAt
-    ? `Synced ${formatDistanceToNow(new Date(lastFetchedAt), { addSuffix: true })}`
+  const parsedFetchedMs = lastFetchedAt ? Date.parse(lastFetchedAt) : Number.NaN
+  const syncedLabel = !Number.isNaN(parsedFetchedMs)
+    ? `Synced ${formatDistanceToNow(new Date(parsedFetchedMs), { addSuffix: true })}`
     : "Ready to search"
 
   return (

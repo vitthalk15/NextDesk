@@ -42,6 +42,25 @@ export interface ProfileCompletenessInput {
 export function buildProfileCompletenessInput(
   profileData: FullProfileData
 ): ProfileCompletenessInput {
+  const validSkills = profileData.skills.filter(
+    (s) => s.name.trim().length > 0
+  )
+  const validWorkExperiences = profileData.workExperiences.filter(
+    (w) => w.title.trim().length > 0 && w.company.trim().length > 0
+  )
+  const validEducations = profileData.educations.filter(
+    (e) =>
+      e.institution.trim().length > 0 &&
+      ((e.degree?.trim().length ?? 0) > 0 ||
+        (e.field_of_study?.trim().length ?? 0) > 0)
+  )
+  const validProjects = profileData.projects.filter(
+    (p) => p.name.trim().length > 0
+  )
+  const validCertifications = profileData.certifications.filter(
+    (c) => c.name.trim().length > 0
+  )
+
   return {
     fullName: profileData.profile.full_name,
     phone: profileData.profile.phone,
@@ -52,14 +71,14 @@ export function buildProfileCompletenessInput(
     websiteUrl: profileData.profile.website_url,
     additionalLinks: profileData.profile.additional_links,
     summary: profileData.profile.professional_summary,
-    skillsCount: profileData.skills.length,
-    workExperiencesCount: profileData.workExperiences.length,
-    hasWorkResponsibilities: profileData.workExperiences.some((w) =>
+    skillsCount: validSkills.length,
+    workExperiencesCount: validWorkExperiences.length,
+    hasWorkResponsibilities: validWorkExperiences.some((w) =>
       w.responsibilities.some((r) => r.trim().length > 0)
     ),
-    educationsCount: profileData.educations.length,
-    projectsCount: profileData.projects.length,
-    certificationsCount: profileData.certifications.length,
+    educationsCount: validEducations.length,
+    projectsCount: validProjects.length,
+    certificationsCount: validCertifications.length,
   }
 }
 

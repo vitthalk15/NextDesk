@@ -229,41 +229,76 @@ function extractSalary(text: string): string | null {
   return rangeMatch ? rangeMatch[1].replace(/\s+/g, " ").trim() : null
 }
 
-function extractJobType(text: string, fallback: string): string {
+function extractJobType(text: string): string | null {
   if (/\bintern(?:ship)?\b/i.test(text)) return "Internship"
   if (/\bcontract(?:or)?\b|\bfreelance\b/i.test(text)) return "Contract"
   if (/\bpart[\s-]?time\b/i.test(text)) return "Part-time"
   if (/\bfull[\s-]?time\b/i.test(text)) return "Full-time"
-  return fallback || "Full-time"
+  return null
 }
 
-function extractExperienceLevel(text: string, title: string): string {
+function extractExperienceLevel(text: string, title: string): string | null {
   const combined = `${title} ${text}`
   if (/\bintern(?:ship)?\b/i.test(title)) return "Internship"
   if (/\bstaff\b|\bprincipal\b|\blead\b|\barchitect\b|\bdirector\b/i.test(title)) {
     return "Staff / Lead"
   }
   if (/\bsenior\b|\bsr\.?\b/i.test(combined)) return "Senior"
+  if (/\bmid[\s-]?level\b|\bintermediate\b/i.test(combined)) return "Mid-level"
   if (/\bjunior\b|\bjr\.?\b|\bentry[\s-]?level\b|\bnew grad\b/i.test(combined)) {
     return "Entry-level"
   }
-  return "Mid-level"
+  return null
 }
 
-function sanitizeHttpUrl(candidate: string | undefined | null): string | null {
+const TRACKING_QUERY_PARAMS = new Set([
+  "gh_src",
+  "lever-source",
+  "ref",
+  "source",
+  "fbclid",
+  "gclid",
+  "mc_cid",
+  "mc_eid",
+])
+
+export function sanitizeHttpUrl(candidate: string | undefined | null): string | null {
   if (!candidate) return null
+  const trimmed = candidate.trim()
+  if (!trimmed) return null
   try {
-    const parsed = new URL(candidate)
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.toString()
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null
     }
-    return null
+    return parsed.toString()
   } catch {
     return null
   }
 }
 
-function isExpectedPlatformUrl(
+export function canonicalizeJobUrl(candidate: string | undefined | null): string | null {
+  const safe = sanitizeHttpUrl(candidate)
+  if (!safe) return null
+  try {
+    const parsed = new URL(safe)
+    parsed.hash = ""
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const lower = key.toLowerCase()
+      if (lower.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lower)) {
+        parsed.searchParams.delete(key)
+      }
+    }
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
+      parsed.pathname = parsed.pathname.slice(0, -1)
+    }
+    return parsed.toString()
+  } catch {
+    return safe
+  }
+}
+
+export function isExpectedPlatformUrl(
   urlString: string,
   platform: JobPlatform
 ): boolean {
@@ -276,11 +311,22 @@ function isExpectedPlatformUrl(
     }
 
     const segments = parsed.pathname.split("/").filter(Boolean)
-    // Filter out company root directory pages that are not individual job postings
-    if (platform === "lever" && segments.length < 2) return false
-    if (platform === "greenhouse" && !segments.includes("jobs")) return false
-    if (platform === "workable" && segments.length < 2) return false
-    if (platform === "wellfound" && !segments.includes("jobs")) return false
+    // Filter out company root/directory pages that are not individual job postings
+    if (platform === "lever") {
+      return segments.length >= 2 && segments[0] !== "jobs"
+    }
+    if (platform === "greenhouse") {
+      const jobsIdx = segments.indexOf("jobs")
+      return jobsIdx !== -1 && Boolean(segments[jobsIdx + 1])
+    }
+    if (platform === "workable") {
+      if (segments[0] === "view") return segments.length >= 2
+      return segments.length >= 2 && (segments.includes("j") || segments.length >= 3)
+    }
+    if (platform === "wellfound") {
+      const jobsIdx = segments.indexOf("jobs")
+      return jobsIdx !== -1 && segments.length >= 2 && Boolean(segments[jobsIdx + 1])
+    }
 
     return true
   } catch {
@@ -347,13 +393,20 @@ function resolveCompanyLogo(
   return `https://icons.duckduckgo.com/ip3/${domain}.ico`
 }
 
-function sanitizeTextSnippet(raw: string): string {
-  return raw
+function safeCodePoint(code: number): string {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return ""
+  try {
+    return String.fromCodePoint(code)
+  } catch {
+    return ""
+  }
+}
+
+export function sanitizeTextSnippet(raw: string, maxLength = 1000): string {
+  const decoded = raw
     .replace(/<[^>]+>/g, " ")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
-      String.fromCharCode(parseInt(hex, 16))
-    )
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => safeCodePoint(parseInt(dec, 10)))
     .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&apos;/gi, "'")
@@ -362,24 +415,28 @@ function sanitizeTextSnippet(raw: string): string {
     .replace(/&nbsp;/gi, " ")
     .replace(/&ndash;/gi, "–")
     .replace(/&mdash;/gi, "—")
+    .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim()
+
+  if (decoded.length <= maxLength) return decoded
+  return `${decoded.slice(0, maxLength - 1).trimEnd()}…`
 }
 
-function normalizeBraveResult(
+export function normalizeBraveResult(
   result: BraveWebResult,
   platform: JobPlatform,
   signals: JobSearchSignals
 ): NormalizedJobDraft | null {
-  const jobUrl = sanitizeHttpUrl(result.url)
+  const jobUrl = canonicalizeJobUrl(result.url)
   if (!jobUrl || !isExpectedPlatformUrl(jobUrl, platform)) return null
 
   const snippetParts = [
     result.description ?? "",
-    ...(result.extra_snippets ?? []),
-  ].filter(Boolean)
-  const description = sanitizeTextSnippet(snippetParts.join(" "))
-  const rawTitle = sanitizeTextSnippet(result.title ?? "")
+    ...(Array.isArray(result.extra_snippets) ? result.extra_snippets : []),
+  ].filter((part): part is string => typeof part === "string" && part.length > 0)
+  const description = sanitizeTextSnippet(snippetParts.join(" "), 1000)
+  const rawTitle = sanitizeTextSnippet(result.title ?? "", 240)
   if (!rawTitle) return null
 
   const { title, company, titleHintLocation } = parseTitleAndCompany(
@@ -390,12 +447,9 @@ function normalizeBraveResult(
   )
 
   const combinedText = `${rawTitle} ${description}`
-  const location =
-    titleHintLocation ??
-    extractLocation(combinedText) ??
-    (signals.preferredLocation || "Remote")
+  const location = titleHintLocation ?? extractLocation(combinedText)
   const salary = extractSalary(combinedText)
-  const jobType = extractJobType(combinedText, signals.jobType)
+  const jobType = extractJobType(combinedText)
   const experienceLevel = extractExperienceLevel(description, title)
   const tags = extractTagsFromText(combinedText, signals.techStack)
   const companyLogo = resolveCompanyLogo(
@@ -441,8 +495,13 @@ async function executeBraveRequest(
   count: number,
   apiKey: string
 ): Promise<BraveWebResult[]> {
+  const trimmedQuery = query.trim()
+  if (!trimmedQuery || trimmedQuery.length > 400) {
+    throw new BraveSearchError("Invalid job search query.", 400)
+  }
+
   const params = new URLSearchParams({
-    q: query,
+    q: trimmedQuery,
     freshness,
     count: String(Math.min(20, Math.max(5, count))),
     search_lang: "en",
@@ -461,12 +520,21 @@ async function executeBraveRequest(
         signal: AbortSignal.timeout(12000),
       })
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Network error contacting Brave Search"
-      throw new BraveSearchError(`Brave Search request failed: ${message}`)
+      if (
+        err instanceof Error &&
+        (err.name === "TimeoutError" || err.name === "AbortError")
+      ) {
+        throw new BraveSearchError(
+          "Brave Search request timed out. Please try again.",
+          504
+        )
+      }
+      throw new BraveSearchError(
+        "Unable to reach Brave Search right now. Please check your connection and try again."
+      )
     }
 
-    if (response.status === 429 && attempt === 0) {
+    if ((response.status === 429 || response.status >= 500) && attempt === 0) {
       await sleep(1100)
       continue
     }
@@ -490,8 +558,21 @@ async function executeBraveRequest(
       )
     }
 
-    const payload = (await response.json()) as BraveSearchApiResponse
-    return payload.web?.results ?? []
+    let payload: BraveSearchApiResponse
+    try {
+      payload = (await response.json()) as BraveSearchApiResponse
+    } catch {
+      throw new BraveSearchError(
+        "Received a malformed response from Brave Search.",
+        response.status
+      )
+    }
+
+    const results = payload?.web?.results
+    if (!Array.isArray(results)) {
+      return []
+    }
+    return results
   }
 
   return []
@@ -514,8 +595,9 @@ export async function fetchPlatformJobsFromBrave(
   const mergedByUrl = new Map<string, BraveWebResult>()
   const addResults = (items: BraveWebResult[]) => {
     for (const item of items) {
-      if (item.url && !mergedByUrl.has(item.url)) {
-        mergedByUrl.set(item.url, item)
+      const canonical = canonicalizeJobUrl(item.url)
+      if (canonical && !mergedByUrl.has(canonical)) {
+        mergedByUrl.set(canonical, { ...item, url: canonical })
       }
     }
   }
@@ -523,14 +605,14 @@ export async function fetchPlatformJobsFromBrave(
   let usedQuery = primaryQuery
   addResults(await executeBraveRequest(primaryQuery, "pw", count, apiKey))
 
-  // Expand to past month when fewer than 10 jobs found
-  if (mergedByUrl.size < 10) {
+  // Expand to past month when fewer than 8 jobs found
+  if (mergedByUrl.size < 8) {
     await sleep(1100)
     addResults(await executeBraveRequest(primaryQuery, "pm", count, apiKey))
   }
 
-  // Broaden to unquoted role without strict location/skill filter when still under 8 jobs
-  if (mergedByUrl.size < 8) {
+  // Broaden once to unquoted role without strict location/skill filter when still under 5 jobs
+  if (mergedByUrl.size < 5) {
     const relaxedQuery = buildPlatformSearchQuery(platform, signals, {
       includeLocation: false,
       includeSkills: false,
@@ -540,21 +622,6 @@ export async function fetchPlatformJobsFromBrave(
       await sleep(1100)
       usedQuery = relaxedQuery
       addResults(await executeBraveRequest(relaxedQuery, "pm", count, apiKey))
-    }
-  }
-
-  // Final fallback to broader role category (e.g. "Software Engineer Intern") when still under 6 jobs
-  if (mergedByUrl.size < 6) {
-    const broadQuery = buildPlatformSearchQuery(platform, signals, {
-      includeLocation: false,
-      includeSkills: true,
-      quoteRole: false,
-      broadRole: true,
-    })
-    if (broadQuery !== usedQuery && broadQuery !== primaryQuery) {
-      await sleep(1100)
-      usedQuery = broadQuery
-      addResults(await executeBraveRequest(broadQuery, "pm", count, apiKey))
     }
   }
 
@@ -587,18 +654,50 @@ async function fetchLogoFromJobPage(
   jobUrl: string,
   platform: JobPlatform
 ): Promise<string | null> {
+  if (!jobUrl.startsWith("https://") || !isExpectedPlatformUrl(jobUrl, platform)) {
+    return null
+  }
+
   try {
-    const res = await fetch(jobUrl, {
+    let targetUrl = jobUrl
+    let res = await fetch(targetUrl, {
       method: "GET",
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Accept: "text/html,application/xhtml+xml",
       },
-      redirect: "follow",
+      redirect: "manual",
       cache: "no-store",
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(1500),
     })
+
+    if (res.status >= 300 && res.status < 400) {
+      const locationHeader = res.headers.get("location")
+      if (!locationHeader) return null
+      const resolvedRedirect = sanitizeHttpUrl(
+        new URL(locationHeader, targetUrl).toString()
+      )
+      if (
+        !resolvedRedirect ||
+        !resolvedRedirect.startsWith("https://") ||
+        !isExpectedPlatformUrl(resolvedRedirect, platform)
+      ) {
+        return null
+      }
+      targetUrl = resolvedRedirect
+      res = await fetch(targetUrl, {
+        method: "GET",
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml",
+        },
+        redirect: "manual",
+        cache: "no-store",
+        signal: AbortSignal.timeout(1500),
+      })
+    }
 
     if (!res.ok) return null
     const html = await res.text()
@@ -649,9 +748,18 @@ async function fetchLogoFromJobPage(
 }
 
 async function enrichCompanyLogos(jobs: NormalizedJobDraft[]): Promise<void> {
-  const CONCURRENCY = 6
-  for (let i = 0; i < jobs.length; i += CONCURRENCY) {
-    const batch = jobs.slice(i, i + CONCURRENCY)
+  const MAX_ENRICH = 15
+  const CONCURRENCY = 5
+  const targets = jobs
+    .filter(
+      (job) =>
+        !job.company_logo ||
+        job.company_logo.includes("icons.duckduckgo.com")
+    )
+    .slice(0, MAX_ENRICH)
+
+  for (let i = 0; i < targets.length; i += CONCURRENCY) {
+    const batch = targets.slice(i, i + CONCURRENCY)
     await Promise.allSettled(
       batch.map(async (job) => {
         const pageLogo = await fetchLogoFromJobPage(job.job_url, job.platform)

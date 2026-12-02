@@ -32,6 +32,19 @@ interface JobsDashboardProps {
   initialData: JobsPagePayload
 }
 
+function isSafeHttpUrl(candidate: string | null | undefined): string | null {
+  if (!candidate) return null
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString()
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 export function JobsDashboard({ initialData }: JobsDashboardProps) {
   const [data, setData] = useState<JobsPagePayload>(initialData)
   const [selectedPlatforms, setSelectedPlatforms] = useState<JobPlatform[]>(
@@ -158,6 +171,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
   }
 
   async function handleToggleSave(job: JobRecord) {
+    if (savingIds[job.id]) return
     const nextSaved = !job.saved_status
 
     setSavingIds((prev) => ({ ...prev, [job.id]: true }))
@@ -217,7 +231,18 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
   }
 
   function handleApply(job: JobRecord) {
-    window.open(job.job_url, "_blank", "noopener,noreferrer")
+    const safeUrl = isSafeHttpUrl(job.job_url)
+    if (!safeUrl) {
+      toast.add({
+        id: `invalid-url-${job.id}`,
+        type: "error",
+        title: "Invalid job link",
+        description: "This listing does not have a valid external application URL.",
+      })
+      return
+    }
+
+    window.open(safeUrl, "_blank", "noopener,noreferrer")
 
     if (job.applied_status !== "not_applied") {
       return
@@ -392,15 +417,17 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
                   </Badge>
                 </div>
               </div>
-              <a
-                href={confirmApplyJob.job_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Re-open job posting"
-                className="shrink-0 rounded-md p-1.5 text-slate-400 transition-colors hover:bg-white hover:text-[#168BFF]"
-              >
-                <ExternalLink className="size-3.5" />
-              </a>
+              {isSafeHttpUrl(confirmApplyJob.job_url) && (
+                <a
+                  href={isSafeHttpUrl(confirmApplyJob.job_url) ?? "#"}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Re-open job posting"
+                  className="shrink-0 rounded-md p-1.5 text-slate-400 transition-colors hover:bg-white hover:text-[#168BFF]"
+                >
+                  <ExternalLink className="size-3.5" />
+                </a>
+              )}
             </div>
           )}
 

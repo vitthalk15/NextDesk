@@ -89,9 +89,11 @@ export function JobsSidebar({
                       {item.subtitle}
                     </p>
                     <p className="mt-0.5 text-[10px] text-slate-400">
-                      {formatDistanceToNow(new Date(item.timestamp), {
-                        addSuffix: true,
-                      })}
+                      {!Number.isNaN(Date.parse(item.timestamp))
+                        ? formatDistanceToNow(new Date(item.timestamp), {
+                            addSuffix: true,
+                          })
+                        : "Recently"}
                     </p>
                   </div>
                 </li>

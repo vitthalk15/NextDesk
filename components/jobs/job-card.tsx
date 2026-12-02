@@ -29,13 +29,20 @@ interface JobCardProps {
   onApply: (job: JobRecord) => void
 }
 
+function safeCodePoint(code: number): string {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return ""
+  try {
+    return String.fromCodePoint(code)
+  } catch {
+    return ""
+  }
+}
+
 function cleanDisplayText(raw: string): string {
   return raw
     .replace(/<[^>]+>/g, " ")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
-      String.fromCharCode(parseInt(hex, 16))
-    )
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/gi, (_, dec) => safeCodePoint(parseInt(dec, 10)))
     .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&apos;/gi, "'")
@@ -44,6 +51,7 @@ function cleanDisplayText(raw: string): string {
     .replace(/&nbsp;/gi, " ")
     .replace(/&ndash;/gi, "–")
     .replace(/&mdash;/gi, "—")
+    .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim()
 }
@@ -228,7 +236,7 @@ export function JobCard({
                 ) : (
                   <Briefcase className="size-3.5 shrink-0 text-slate-400" />
                 )}
-                <span className="truncate">{job.job_type || "Full-time"}</span>
+                <span className="truncate">{job.job_type || "Type unlisted"}</span>
               </span>
 
               <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -239,14 +247,14 @@ export function JobCard({
               <span className="inline-flex min-w-0 items-center gap-1.5">
                 <GraduationCap className="size-3.5 shrink-0 text-slate-400" />
                 <span className="truncate">
-                  {job.experience_level || "Mid-level"}
+                  {job.experience_level || "Level unlisted"}
                 </span>
               </span>
 
               <span className="inline-flex min-w-0 items-center gap-1.5">
                 <MapPin className="size-3.5 shrink-0 text-slate-400" />
                 <span className="truncate">
-                  {job.location || "Remote / Flexible"}
+                  {job.location || "Location unlisted"}
                 </span>
               </span>
             </div>

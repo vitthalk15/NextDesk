@@ -91,6 +91,30 @@ export type Database = {
           sort_order?: number
           start_date?: string | null
           updated_at?: string
+          user_id: string
+        }
+        Relationships: []
+      }
+      job_platform_caches: {
+        Row: {
+          last_fetched_at: string
+          platform: string
+          profile_updated_at: string
+          result_count: number
+          user_id: string
+        }
+        Insert: {
+          last_fetched_at?: string
+          platform: string
+          profile_updated_at?: string
+          result_count?: number
+          user_id: string
+        }
+        Update: {
+          last_fetched_at?: string
+          platform?: string
+          profile_updated_at?: string
+          result_count?: number
           user_id?: string
         }
         Relationships: []
