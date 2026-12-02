@@ -32,6 +32,7 @@ function revalidateProfileRoutes() {
   revalidatePath("/dashboard", "layout")
   revalidatePath("/dashboard")
   revalidatePath("/dashboard/profile")
+  revalidatePath("/dashboard/jobs")
 }
 
 export async function getProfileData(): Promise<

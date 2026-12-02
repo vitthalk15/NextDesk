@@ -95,6 +95,72 @@ export type Database = {
         }
         Relationships: []
       }
+      jobs: {
+        Row: {
+          applied_status: string
+          company: string
+          company_logo: string | null
+          created_at: string
+          description: string | null
+          experience_level: string | null
+          fetched_at: string
+          id: string
+          job_type: string | null
+          job_url: string
+          location: string | null
+          match_score: number
+          platform: string
+          salary: string | null
+          saved_status: boolean
+          source_url: string | null
+          tags: Json
+          title: string
+          user_id: string
+        }
+        Insert: {
+          applied_status?: string
+          company: string
+          company_logo?: string | null
+          created_at?: string
+          description?: string | null
+          experience_level?: string | null
+          fetched_at?: string
+          id?: string
+          job_type?: string | null
+          job_url: string
+          location?: string | null
+          match_score?: number
+          platform: string
+          salary?: string | null
+          saved_status?: boolean
+          source_url?: string | null
+          tags?: Json
+          title: string
+          user_id: string
+        }
+        Update: {
+          applied_status?: string
+          company?: string
+          company_logo?: string | null
+          created_at?: string
+          description?: string | null
+          experience_level?: string | null
+          fetched_at?: string
+          id?: string
+          job_type?: string | null
+          job_url?: string
+          location?: string | null
+          match_score?: number
+          platform?: string
+          salary?: string | null
+          saved_status?: boolean
+          source_url?: string | null
+          tags?: Json
+          title?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       profiles: {
         Row: {
           active_resume_id: string | null

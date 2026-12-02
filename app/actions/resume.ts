@@ -83,6 +83,7 @@ function revalidateWorkspaceRoutes() {
   revalidatePath("/dashboard")
   revalidatePath("/dashboard/profile")
   revalidatePath("/dashboard/resume")
+  revalidatePath("/dashboard/jobs")
 }
 
 function isStorageNotFoundError(message: string): boolean {

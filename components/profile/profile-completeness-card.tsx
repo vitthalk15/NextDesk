@@ -1,5 +1,6 @@
 "use client"
 
+import Link from "next/link"
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react"
 import {
   Briefcase01Icon,
@@ -7,14 +8,17 @@ import {
   CheckmarkCircle02Icon,
   Link01Icon,
   Mortarboard01Icon,
+  MultiplicationSignCircleIcon,
   Note01Icon,
   SourceCodeIcon,
   SparklesIcon,
   User02Icon,
 } from "@hugeicons/core-free-icons"
+import { ArrowUpRight } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
-import type { AdditionalLink } from "@/lib/profile/types"
+import type { AdditionalLink, FullProfileData } from "@/lib/profile/types"
 import { cn } from "@/lib/utils"
 
 export interface ProfileCompletenessInput {
@@ -33,6 +37,30 @@ export interface ProfileCompletenessInput {
   educationsCount: number
   projectsCount: number
   certificationsCount: number
+}
+
+export function buildProfileCompletenessInput(
+  profileData: FullProfileData
+): ProfileCompletenessInput {
+  return {
+    fullName: profileData.profile.full_name,
+    phone: profileData.profile.phone,
+    location: profileData.profile.location,
+    headline: profileData.profile.headline,
+    linkedinUrl: profileData.profile.linkedin_url,
+    githubUrl: profileData.profile.github_url,
+    websiteUrl: profileData.profile.website_url,
+    additionalLinks: profileData.profile.additional_links,
+    summary: profileData.profile.professional_summary,
+    skillsCount: profileData.skills.length,
+    workExperiencesCount: profileData.workExperiences.length,
+    hasWorkResponsibilities: profileData.workExperiences.some((w) =>
+      w.responsibilities.some((r) => r.trim().length > 0)
+    ),
+    educationsCount: profileData.educations.length,
+    projectsCount: profileData.projects.length,
+    certificationsCount: profileData.certifications.length,
+  }
 }
 
 export interface ProfileCompletenessSection {
@@ -178,12 +206,14 @@ export function calculateProfileCompleteness(
 interface ProfileCompletenessCardProps {
   data: ProfileCompletenessInput
   onSelectSection?: (tabId: string) => void
+  variant?: "wide" | "sidebar"
   className?: string
 }
 
 export function ProfileCompletenessCard({
   data,
   onSelectSection,
+  variant = "wide",
   className,
 }: ProfileCompletenessCardProps) {
   const {
@@ -193,32 +223,180 @@ export function ProfileCompletenessCard({
     sections,
   } = calculateProfileCompleteness(data)
 
-  const radius = 36
+  const isSuccess = percentage >= 70
+  const isComplete = percentage === 100
+  const statusLabel = isComplete
+    ? "Profile Complete"
+    : isSuccess
+      ? "Strong Profile"
+      : percentage >= 40
+        ? "Incomplete"
+        : "Needs Attention"
+
+  const ringStrokeColor = isSuccess ? "#10b981" : "#ef4444"
+  const statusBadgeClass = isSuccess
+    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+    : "border-red-200 bg-red-50 text-red-700"
+
+  const ringSize = variant === "sidebar" ? 72 : 84
+  const radius = variant === "sidebar" ? 30 : 36
+  const center = variant === "sidebar" ? 36 : 44
+  const viewBox = variant === "sidebar" ? "0 0 72 72" : "0 0 88 88"
   const circumference = 2 * Math.PI * radius
   const strokeDashoffset = circumference - (percentage / 100) * circumference
 
-  const isComplete = percentage === 100
-  const statusLabel =
-    percentage === 100
-      ? "Profile Complete"
-      : percentage >= 75
-        ? "Strong Profile"
-        : percentage >= 40
-          ? "Getting There"
-          : "Just Started"
+  if (variant === "sidebar") {
+    return (
+      <Card
+        className={cn(
+          "gap-0 overflow-hidden rounded-xl border-slate-200/90 bg-white py-0 shadow-none",
+          className
+        )}
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <span className="flex size-6 items-center justify-center rounded-md bg-slate-200/60 text-slate-700">
+              <HugeiconsIcon icon={User02Icon} size={14} />
+            </span>
+            <h3 className="text-xs font-semibold tracking-tight text-slate-900">
+              Profile Completeness
+            </h3>
+          </div>
+          <Badge
+            variant="outline"
+            className={cn(
+              "h-5 rounded-full px-2 text-[10px] font-semibold",
+              statusBadgeClass
+            )}
+          >
+            {statusLabel}
+          </Badge>
+        </div>
+
+        <CardContent className="space-y-4 p-4">
+          {/* Single Progress Indicator (Circular Ring Only) */}
+          <div className="flex items-center gap-3.5">
+            <div
+              className="relative flex shrink-0 items-center justify-center"
+              style={{ width: ringSize, height: ringSize }}
+              role="progressbar"
+              aria-valuenow={percentage}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label={`Profile completeness: ${percentage}%`}
+            >
+              <svg
+                viewBox={viewBox}
+                className="size-full -rotate-90"
+                aria-hidden="true"
+              >
+                <circle
+                  cx={center}
+                  cy={center}
+                  r={radius}
+                  fill="none"
+                  stroke="#e2e8f0"
+                  strokeWidth="6"
+                />
+                <circle
+                  cx={center}
+                  cy={center}
+                  r={radius}
+                  fill="none"
+                  stroke={ringStrokeColor}
+                  strokeWidth="6"
+                  strokeLinecap="round"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={strokeDashoffset}
+                  className="transition-[stroke-dashoffset,stroke] duration-500 ease-out"
+                />
+              </svg>
+              <div className="absolute inset-0 flex items-center justify-center leading-none">
+                <span
+                  className={cn(
+                    "font-mono text-sm font-bold tracking-tight tabular-nums",
+                    isSuccess ? "text-emerald-700" : "text-red-600"
+                  )}
+                >
+                  {percentage}%
+                </span>
+              </div>
+            </div>
+
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="text-xs font-semibold text-slate-900">
+                {completedSectionsCount} of {totalSectionsCount} categories
+              </p>
+              <p className="text-[11px] leading-snug text-slate-500">
+                {isComplete
+                  ? "Your profile is ready for AI job matching."
+                  : "Complete missing sections in red to improve job matches."}
+              </p>
+            </div>
+          </div>
+
+          {/* Section Checklist Grid */}
+          <div className="grid grid-cols-2 gap-1.5 border-t border-slate-100 pt-3">
+            {sections.map((section) => (
+              <Link
+                key={section.id}
+                href="/dashboard/profile"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors",
+                  section.completed
+                    ? "border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-50"
+                    : "border-red-200/80 bg-red-50/50 text-red-700 hover:bg-red-50"
+                )}
+              >
+                <HugeiconsIcon
+                  icon={
+                    section.completed
+                      ? CheckmarkCircle02Icon
+                      : MultiplicationSignCircleIcon
+                  }
+                  size={13}
+                  className={cn(
+                    "shrink-0",
+                    section.completed ? "text-emerald-600" : "text-red-500"
+                  )}
+                />
+                <span className="truncate">{section.label}</span>
+              </Link>
+            ))}
+          </div>
+
+          <Button
+            type="button"
+            variant={isComplete ? "outline" : "default"}
+            size="lg"
+            render={<Link href="/dashboard/profile" />}
+            className={cn(
+              "h-8 w-full justify-between rounded-lg px-3 text-xs font-medium",
+              isComplete
+                ? "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                : "bg-[#168BFF] text-white hover:bg-[#0f7ae5]"
+            )}
+          >
+            <span>{isComplete ? "Review Profile" : "Complete Profile"}</span>
+            <ArrowUpRight className="size-3.5" />
+          </Button>
+        </CardContent>
+      </Card>
+    )
+  }
 
   return (
     <Card
       className={cn(
-        "border-slate-200/90 bg-white shadow-none",
+        "gap-0 overflow-hidden rounded-xl border-slate-200/90 bg-white py-0 shadow-none",
         className
       )}
     >
-      <CardContent className="flex flex-col gap-5 p-5 sm:flex-row sm:items-center sm:justify-between">
-        {/* Circular Ring + Headline */}
+      <CardContent className="flex flex-col gap-5 p-5 lg:flex-row lg:items-center lg:justify-between">
+        {/* Single Progress Indicator (Circular Ring Only) + Headline */}
         <div className="flex items-center gap-4">
           <div
-            className="relative flex size-[88px] shrink-0 items-center justify-center"
+            className="relative flex size-[84px] shrink-0 items-center justify-center"
             role="progressbar"
             aria-valuenow={percentage}
             aria-valuemin={0}
@@ -226,24 +404,24 @@ export function ProfileCompletenessCard({
             aria-label={`Profile completeness: ${percentage}%`}
           >
             <svg
-              viewBox="0 0 88 88"
+              viewBox={viewBox}
               className="size-full -rotate-90"
               aria-hidden="true"
             >
               <circle
-                cx="44"
-                cy="44"
+                cx={center}
+                cy={center}
                 r={radius}
                 fill="none"
                 stroke="#e2e8f0"
                 strokeWidth="7"
               />
               <circle
-                cx="44"
-                cy="44"
+                cx={center}
+                cy={center}
                 r={radius}
                 fill="none"
-                stroke={isComplete ? "#10b981" : "#168BFF"}
+                stroke={ringStrokeColor}
                 strokeWidth="7"
                 strokeLinecap="round"
                 strokeDasharray={circumference}
@@ -251,41 +429,46 @@ export function ProfileCompletenessCard({
                 className="transition-[stroke-dashoffset,stroke] duration-500 ease-out"
               />
             </svg>
-            <div className="absolute inset-0 flex flex-col items-center justify-center">
-              <span className="font-mono text-lg font-bold tracking-tight text-slate-900">
+            <div className="absolute inset-0 flex items-center justify-center leading-none">
+              <span
+                className={cn(
+                  "font-mono text-lg font-bold tracking-tight tabular-nums",
+                  isSuccess ? "text-emerald-700" : "text-red-600"
+                )}
+              >
                 {percentage}%
               </span>
             </div>
           </div>
 
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-semibold text-slate-900">
                 Profile Completeness
               </h3>
               <Badge
+                variant="outline"
                 className={cn(
-                  "text-[10px] font-semibold",
-                  isComplete
-                    ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
-                    : "bg-[#168BFF]/10 text-[#168BFF]"
+                  "h-5 rounded-full px-2 text-[10px] font-semibold",
+                  statusBadgeClass
                 )}
               >
                 {statusLabel}
               </Badge>
             </div>
+
             <p className="text-xs text-slate-500">
               {completedSectionsCount} of {totalSectionsCount} categories
               completed
               {!isComplete
-                ? " — fill in remaining sections to strengthen your profile."
+                ? " — fill in missing sections marked in red to strengthen your profile."
                 : " — your profile is ready for applications."}
             </p>
           </div>
         </div>
 
-        {/* Category Pills */}
-        <div className="flex flex-wrap gap-1.5 sm:max-w-sm sm:justify-end">
+        {/* Category Checklist Grid */}
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:w-[410px] lg:shrink-0">
           {sections.map((section) => {
             const Tag = onSelectSection ? "button" : "span"
             return (
@@ -298,24 +481,29 @@ export function ProfileCompletenessCard({
                     }
                   : {})}
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors",
                   section.completed
-                    ? "border-emerald-200 bg-emerald-50/70 text-emerald-700"
-                    : "border-slate-200 bg-slate-50 text-slate-500",
+                    ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
+                    : "border-red-200/80 bg-red-50/50 text-red-700",
                   onSelectSection &&
-                    "cursor-pointer hover:border-[#168BFF]/40 hover:text-slate-900"
+                    (section.completed
+                      ? "cursor-pointer hover:bg-emerald-50"
+                      : "cursor-pointer hover:bg-red-50")
                 )}
               >
                 <HugeiconsIcon
                   icon={
-                    section.completed ? CheckmarkCircle02Icon : section.icon
+                    section.completed
+                      ? CheckmarkCircle02Icon
+                      : MultiplicationSignCircleIcon
                   }
-                  size={12}
-                  className={
-                    section.completed ? "text-emerald-600" : "text-slate-400"
-                  }
+                  size={13}
+                  className={cn(
+                    "shrink-0",
+                    section.completed ? "text-emerald-600" : "text-red-500"
+                  )}
                 />
-                <span>{section.label}</span>
+                <span className="truncate">{section.label}</span>
               </Tag>
             )
           })}
