@@ -2,7 +2,6 @@
 
 import { revalidatePath } from "next/cache"
 import { z } from "zod"
-import type { Json } from "@/lib/database.types"
 import {
   BraveSearchError,
   fetchJobsAcrossPlatforms,
@@ -25,10 +24,12 @@ import type { ActionResponse, FullProfileData } from "@/lib/profile/types"
 import { createClient } from "@/lib/supabase/server"
 import {
   buildRecentActivity,
+  computeSearchProfileHash,
+  consumeBraveSearchBudget,
   getCachedUserJobs,
   getPlatformCacheMetadata,
   partitionPlatformsByCacheFreshness,
-  upsertPlatformCacheMetadata,
+  persistDiscoveredJobsAtomically,
 } from "@/lib/supabase/queries/jobs"
 import { getUserFullProfile } from "@/lib/supabase/queries/profile"
 
@@ -52,6 +53,8 @@ const overridesSchema = z
 export interface JobsPagePayload {
   jobs: JobRecord[]
   selectedPlatforms: JobPlatform[]
+  stalePlatforms: JobPlatform[]
+  requiresSearchConsent: boolean
   signals: JobSearchSignals
   queries: Record<string, string>
   profileData: FullProfileData
@@ -106,6 +109,8 @@ export async function getJobsPageData(options?: {
   platforms?: JobPlatform[]
   overrides?: JobSearchOverrides
   forceRefresh?: boolean
+  allowExternalSearch?: boolean
+  userConfirmed?: boolean
 }): Promise<ActionResponse<JobsPagePayload> & { unauthorized?: boolean }> {
   const authResult = await resolveAuthenticatedProfile()
   if (!authResult.ok) {
@@ -133,7 +138,15 @@ export async function getJobsPageData(options?: {
   const selectedPlatforms = Array.from(new Set(parsedPlatforms.data))
   const parsedOverrides = overridesSchema.safeParse(options?.overrides)
   const overrides = parsedOverrides.success ? parsedOverrides.data : undefined
-  const flightKey = `${user.id}:${[...selectedPlatforms].sort().join(",")}:${Boolean(options?.forceRefresh)}:${JSON.stringify(overrides ?? {})}`
+  const signals = extractJobSearchSignals(profileData, overrides)
+  const allowExternalSearch = Boolean(
+    options?.allowExternalSearch && options?.userConfirmed
+  )
+  const profileHash = computeSearchProfileHash(
+    signals,
+    profileData.profile.updated_at
+  )
+  const flightKey = `${user.id}:${profileHash}:${[...selectedPlatforms].sort().join(",")}:${Boolean(options?.forceRefresh)}:${allowExternalSearch}`
 
   const existingFlight = inFlightUserFetches.get(flightKey)
   if (existingFlight) {
@@ -144,9 +157,10 @@ export async function getJobsPageData(options?: {
     supabase,
     userId: user.id,
     profileData,
+    signals,
     selectedPlatforms,
-    overrides,
     forceRefresh: Boolean(options?.forceRefresh),
+    allowExternalSearch,
   }).finally(() => {
     inFlightUserFetches.delete(flightKey)
   })
@@ -159,19 +173,20 @@ async function executeGetJobsPageData(params: {
   supabase: Awaited<ReturnType<typeof createClient>>
   userId: string
   profileData: FullProfileData
+  signals: JobSearchSignals
   selectedPlatforms: JobPlatform[]
-  overrides?: JobSearchOverrides
   forceRefresh: boolean
+  allowExternalSearch: boolean
 }): Promise<ActionResponse<JobsPagePayload> & { unauthorized?: boolean }> {
   const {
     supabase,
     userId,
     profileData,
+    signals,
     selectedPlatforms,
-    overrides,
     forceRefresh,
+    allowExternalSearch,
   } = params
-  const signals = extractJobSearchSignals(profileData, overrides)
 
   const queries: Record<string, string> = {}
   for (const platform of selectedPlatforms) {
@@ -193,7 +208,35 @@ async function executeGetJobsPageData(params: {
 
   const platformsToFetch = forceRefresh ? selectedPlatforms : stalePlatforms
 
-  // 2. If all selected platforms have cached jobs within the last 6 hours, return cache
+  // 2. Never trigger external Brave Search automatically without explicit user consent
+  if (!allowExternalSearch) {
+    const filteredJobs = allCachedJobs.filter((j) =>
+      selectedPlatforms.includes(j.platform)
+    )
+    return {
+      success: true,
+      data: {
+        jobs: filteredJobs,
+        selectedPlatforms,
+        stalePlatforms,
+        requiresSearchConsent: stalePlatforms.length > 0,
+        signals,
+        queries,
+        profileData,
+        recentActivity: buildRecentActivity({
+          jobs: allCachedJobs,
+          profileUpdatedAt: profileData.profile.updated_at,
+          hasResume: profileData.hasResume,
+        }),
+        fromCache: filteredJobs.length > 0,
+        lastFetchedAt: latestFetchedAt,
+        platformErrors: {},
+        fetchWarning: tableMissingWarning,
+      },
+    }
+  }
+
+  // 3. If all selected platforms have cached jobs within the last 6 hours, return cache without consuming budget
   if (cachedRes.ok && platformsToFetch.length === 0) {
     const filteredJobs = allCachedJobs.filter((j) =>
       selectedPlatforms.includes(j.platform)
@@ -203,6 +246,8 @@ async function executeGetJobsPageData(params: {
       data: {
         jobs: filteredJobs,
         selectedPlatforms,
+        stalePlatforms: [],
+        requiresSearchConsent: false,
         signals,
         queries,
         profileData,
@@ -218,7 +263,46 @@ async function executeGetJobsPageData(params: {
     }
   }
 
-  // 3. Otherwise fetch stale/requested platforms from Brave Search API and upsert to Supabase
+  // 4. Enforce atomic DB-backed per-user and shared Brave API request budgets
+  const budget = await consumeBraveSearchBudget(supabase)
+  if (!budget.allowed) {
+    const waitMinutes = Math.max(1, Math.ceil(budget.retryAfterSeconds / 60))
+    const limitMessage =
+      budget.limitScope === "user"
+        ? `You have reached your hourly job search limit. Please try again in ~${waitMinutes} min (retry after ${budget.retryAfterSeconds}s).`
+        : `Shared job search capacity is temporarily full. Please try again in ~${waitMinutes} min (retry after ${budget.retryAfterSeconds}s).`
+
+    const fallbackJobs = allCachedJobs.filter((j) =>
+      selectedPlatforms.includes(j.platform)
+    )
+    return {
+      success: true,
+      data: {
+        jobs: fallbackJobs,
+        selectedPlatforms,
+        stalePlatforms,
+        requiresSearchConsent: false,
+        signals,
+        queries,
+        profileData,
+        recentActivity: buildRecentActivity({
+          jobs: allCachedJobs,
+          profileUpdatedAt: profileData.profile.updated_at,
+          hasResume: profileData.hasResume,
+        }),
+        fromCache: fallbackJobs.length > 0,
+        lastFetchedAt: latestFetchedAt,
+        platformErrors: {},
+        fetchWarning:
+          fallbackJobs.length > 0
+            ? `${limitMessage} Showing your cached matches.`
+            : undefined,
+        jobsError: fallbackJobs.length === 0 ? limitMessage : undefined,
+      },
+    }
+  }
+
+  // 5. Fetch stale/requested platforms from Brave Search API and persist atomically
   let platformErrors: Partial<Record<JobPlatform, string>> = {}
   let fetchWarning: string | undefined = tableMissingWarning
   let ephemeralJobs: JobRecord[] = []
@@ -253,82 +337,19 @@ async function executeGetJobsPageData(params: {
       }))
     } else {
       const nowIso = new Date().toISOString()
-      let persistenceFailed = false
+      const refreshedPlatforms = platformsToFetch.filter((p) => !platformErrors[p])
 
-      if (braveResult.jobs.length > 0) {
-        const existingByUrl = new Map(
-          allCachedJobs.map((j) => [j.job_url, j] as const)
-        )
+      const persistRes = await persistDiscoveredJobsAtomically({
+        supabase,
+        userId,
+        jobs: braveResult.jobs,
+        refreshedPlatforms,
+        fetchedAt: nowIso,
+        profileUpdatedAt: profileData.profile.updated_at,
+      })
 
-        const upsertRows = braveResult.jobs.map((draft) => {
-          const existing = existingByUrl.get(draft.job_url)
-          return {
-            user_id: userId,
-            platform: draft.platform,
-            title: draft.title,
-            company: draft.company,
-            company_logo: draft.company_logo,
-            location: draft.location,
-            salary: draft.salary,
-            job_type: draft.job_type,
-            experience_level: draft.experience_level,
-            description: draft.description,
-            tags: draft.tags as unknown as Json,
-            match_score: draft.match_score,
-            job_url: draft.job_url,
-            source_url: draft.source_url,
-            applied_status: existing?.applied_status ?? "not_applied",
-            saved_status: existing?.saved_status ?? false,
-            fetched_at: nowIso,
-          }
-        })
-
-        const { error: upsertError } = await supabase
-          .from("jobs")
-          .upsert(upsertRows, { onConflict: "user_id,job_url" })
-
-        if (upsertError) {
-          persistenceFailed = true
-          console.error("Failed to upsert fetched jobs:", upsertError.message)
-          fetchWarning =
-            "Fetched live jobs, but could not persist updates to Supabase."
-        }
-      }
-
-      if (!persistenceFailed) {
-        // Prune older un-saved, un-applied listings for successfully refreshed platforms
-        const refreshedPlatforms = platformsToFetch.filter(
-          (p) => !platformErrors[p]
-        )
-        if (refreshedPlatforms.length > 0) {
-          await supabase
-            .from("jobs")
-            .delete()
-            .eq("user_id", userId)
-            .in("platform", refreshedPlatforms)
-            .eq("saved_status", false)
-            .eq("applied_status", "not_applied")
-            .lt("fetched_at", nowIso)
-
-          const countByPlatform = new Map<JobPlatform, number>()
-          for (const job of braveResult.jobs) {
-            countByPlatform.set(
-              job.platform,
-              (countByPlatform.get(job.platform) ?? 0) + 1
-            )
-          }
-
-          await upsertPlatformCacheMetadata(
-            supabase,
-            refreshedPlatforms.map((platform) => ({
-              user_id: userId,
-              platform,
-              last_fetched_at: nowIso,
-              profile_updated_at: profileData.profile.updated_at,
-              result_count: countByPlatform.get(platform) ?? 0,
-            }))
-          )
-        }
+      if (!persistRes.ok) {
+        fetchWarning = persistRes.error
       }
     }
   } catch (err) {
@@ -347,6 +368,8 @@ async function executeGetJobsPageData(params: {
         data: {
           jobs: [],
           selectedPlatforms,
+          stalePlatforms,
+          requiresSearchConsent: false,
           signals,
           queries,
           profileData,
@@ -374,6 +397,8 @@ async function executeGetJobsPageData(params: {
       data: {
         jobs: ephemeralJobs,
         selectedPlatforms,
+        stalePlatforms: [],
+        requiresSearchConsent: false,
         signals,
         queries,
         profileData,
@@ -419,6 +444,8 @@ async function executeGetJobsPageData(params: {
     data: {
       jobs: filteredJobs,
       selectedPlatforms,
+      stalePlatforms: latestMeta.stalePlatforms,
+      requiresSearchConsent: false,
       signals,
       queries,
       profileData,

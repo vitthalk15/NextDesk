@@ -568,7 +568,30 @@ export type Database = {
         }
         Returns: boolean
       }
+      consume_brave_search_budget: {
+        Args: {
+          p_global_limit?: number
+          p_user_limit?: number
+          p_window_seconds?: number
+        }
+        Returns: {
+          allowed: boolean
+          global_remaining: number
+          limit_scope: string | null
+          retry_after_seconds: number
+          user_remaining: number
+        }[]
+      }
       set_primary_resume: { Args: { p_resume_id: string }; Returns: undefined }
+      upsert_discovered_jobs: {
+        Args: {
+          p_fetched_at: string
+          p_jobs: Json
+          p_profile_updated_at?: string
+          p_refreshed_platforms: string[]
+        }
+        Returns: number
+      }
     }
     Enums: {
       [_ in never]: never

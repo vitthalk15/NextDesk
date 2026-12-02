@@ -578,12 +578,26 @@ async function executeBraveRequest(
   return []
 }
 
+export type BraveRequestExecutor = (
+  query: string,
+  freshness: "pw" | "pm",
+  count: number,
+  apiKey: string
+) => Promise<BraveWebResult[]>
+
 export async function fetchPlatformJobsFromBrave(
   platform: JobPlatform,
   signals: JobSearchSignals,
-  count = 20
+  count = 20,
+  options?: {
+    requestExecutor?: BraveRequestExecutor
+    apiKeyOverride?: string
+    spacingMs?: number
+  }
 ): Promise<{ query: string; jobs: NormalizedJobDraft[] }> {
-  const apiKey = getBraveApiKey()
+  const apiKey = options?.apiKeyOverride ?? getBraveApiKey()
+  const runRequest = options?.requestExecutor ?? executeBraveRequest
+  const spacingMs = options?.spacingMs ?? 1100
 
   // Primary query: platform sites + quoted role + high-signal skill + location (if set), past week
   const primaryQuery = buildPlatformSearchQuery(platform, signals, {
@@ -592,48 +606,40 @@ export async function fetchPlatformJobsFromBrave(
     quoteRole: true,
   })
 
-  const mergedByUrl = new Map<string, BraveWebResult>()
+  const mergedValidByUrl = new Map<string, NormalizedJobDraft>()
   const addResults = (items: BraveWebResult[]) => {
     for (const item of items) {
-      const canonical = canonicalizeJobUrl(item.url)
-      if (canonical && !mergedByUrl.has(canonical)) {
-        mergedByUrl.set(canonical, { ...item, url: canonical })
+      const normalized = normalizeBraveResult(item, platform, signals)
+      if (normalized && !mergedValidByUrl.has(normalized.job_url)) {
+        mergedValidByUrl.set(normalized.job_url, normalized)
       }
     }
   }
 
   let usedQuery = primaryQuery
-  addResults(await executeBraveRequest(primaryQuery, "pw", count, apiKey))
+  addResults(await runRequest(primaryQuery, "pw", count, apiKey))
 
-  // Expand to past month when fewer than 8 jobs found
-  if (mergedByUrl.size < 8) {
-    await sleep(1100)
-    addResults(await executeBraveRequest(primaryQuery, "pm", count, apiKey))
+  // Expand to past month when fewer than 8 valid job postings are found
+  if (mergedValidByUrl.size < 8) {
+    if (spacingMs > 0) await sleep(spacingMs)
+    addResults(await runRequest(primaryQuery, "pm", count, apiKey))
   }
 
-  // Broaden once to unquoted role without strict location/skill filter when still under 5 jobs
-  if (mergedByUrl.size < 5) {
+  // Broaden once to unquoted role without strict location/skill filter when still under 5 valid postings
+  if (mergedValidByUrl.size < 5) {
     const relaxedQuery = buildPlatformSearchQuery(platform, signals, {
       includeLocation: false,
       includeSkills: false,
       quoteRole: false,
     })
     if (relaxedQuery !== primaryQuery) {
-      await sleep(1100)
+      if (spacingMs > 0) await sleep(spacingMs)
       usedQuery = relaxedQuery
-      addResults(await executeBraveRequest(relaxedQuery, "pm", count, apiKey))
+      addResults(await runRequest(relaxedQuery, "pm", count, apiKey))
     }
   }
 
-  const jobs: NormalizedJobDraft[] = []
-  for (const item of mergedByUrl.values()) {
-    const normalized = normalizeBraveResult(item, platform, signals)
-    if (normalized) {
-      jobs.push(normalized)
-    }
-  }
-
-  return { query: usedQuery, jobs }
+  return { query: usedQuery, jobs: Array.from(mergedValidByUrl.values()) }
 }
 
 const GENERIC_ATS_IMAGE_PATTERNS = [

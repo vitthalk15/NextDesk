@@ -336,16 +336,17 @@ export function extractTagsFromText(
     matched.push(clean)
   }
 
-  // Prioritize user's own skills when present in the job listing
+  // Prioritize user's own skills when present with proper token boundaries
   for (const skill of userSkills) {
-    if (skill.length >= 2 && lower.includes(skill.toLowerCase())) {
-      addTag(skill)
+    const trimmed = skill.trim()
+    if (trimmed.length >= 1 && containsTerm(lower, trimmed.toLowerCase())) {
+      addTag(trimmed)
     }
     if (matched.length >= 4) break
   }
 
   for (const kw of KNOWN_TECH_KEYWORDS) {
-    if (lower.includes(kw.toLowerCase())) {
+    if (containsTerm(lower, kw.toLowerCase())) {
       addTag(kw)
     }
     if (matched.length >= 5) break
@@ -362,11 +363,17 @@ function escapeRegex(value: string): string {
 }
 
 function containsTerm(haystackLower: string, termLower: string): boolean {
-  if (!termLower) return false
-  if (termLower.length <= 3 && /^[a-z0-9]+$/i.test(termLower)) {
-    return new RegExp(`\\b${escapeRegex(termLower)}\\b`, "i").test(haystackLower)
-  }
-  return haystackLower.includes(termLower)
+  const clean = termLower.trim()
+  if (!clean) return false
+  // Use token boundaries so "go" does not match "goals", "java" does not match "javascript",
+  // and trailing punctuation (e.g. "Go.") still matches, while supporting "C++", "C#", ".NET".
+  const prefixBoundary = clean.startsWith(".") ? "(?:^|[^a-z0-9+#.])" : "(?:^|[^a-z0-9+#])"
+  const suffixBoundary = "(?=$|[^a-z0-9+#])"
+  const pattern = new RegExp(
+    `${prefixBoundary}${escapeRegex(clean)}${suffixBoundary}`,
+    "i"
+  )
+  return pattern.test(haystackLower)
 }
 
 export function computeJobMatchScore(
@@ -380,7 +387,8 @@ export function computeJobMatchScore(
   },
   signals: JobSearchSignals
 ): number {
-  const haystack = `${job.title} ${job.description} ${job.tags.join(" ")}`.toLowerCase()
+  // Match strictly against original job title and description (never generated tags)
+  const sourceText = `${job.title} ${job.description}`.toLowerCase()
   const titleLower = job.title.toLowerCase()
 
   // 1. Skills & tech stack overlap (up to 42 pts; 0 if profile has no skills)
@@ -388,7 +396,7 @@ export function computeJobMatchScore(
   let skillScore = 0
   if (techPool.length > 0) {
     const matches = techPool.filter((skill) =>
-      containsTerm(haystack, skill.toLowerCase())
+      containsTerm(sourceText, skill.toLowerCase())
     ).length
     const ratio = matches / Math.min(techPool.length, 6)
     skillScore = Math.round(Math.min(1, ratio) * 42)
@@ -405,7 +413,7 @@ export function computeJobMatchScore(
       containsTerm(titleLower, token)
     ).length
     const bodyMatches = roleTokens.filter((token) =>
-      containsTerm(haystack, token)
+      containsTerm(sourceText, token)
     ).length
     roleScore = Math.round(
       (titleMatches / roleTokens.length) * 16 +
@@ -425,7 +433,7 @@ export function computeJobMatchScore(
     ).slice(0, 15)
     if (summaryTokens.length > 0) {
       const summaryHits = summaryTokens.filter((tok) =>
-        containsTerm(haystack, tok)
+        containsTerm(sourceText, tok)
       ).length
       roleScore += Math.min(3, Math.round((summaryHits / Math.min(5, summaryTokens.length)) * 3))
     }
@@ -488,9 +496,9 @@ export function computeJobMatchScore(
   const eduTerms = signals.educationKeywords ?? []
   if (eduTerms.length > 0) {
     const hasEduMatch =
-      eduTerms.some((term) => containsTerm(haystack, term.toLowerCase())) ||
+      eduTerms.some((term) => containsTerm(sourceText, term.toLowerCase())) ||
       /\b(bachelor|master|b\.?s\.?|m\.?s\.?|degree|computer science|engineering)\b/i.test(
-        haystack
+        sourceText
       )
     if (hasEduMatch) extraScore += 3
   }
@@ -498,7 +506,7 @@ export function computeJobMatchScore(
   const certs = signals.certifications ?? []
   if (certs.length > 0) {
     const hasCertMatch = certs.some((c) =>
-      containsTerm(haystack, c.toLowerCase())
+      containsTerm(sourceText, c.toLowerCase())
     )
     if (hasCertMatch) extraScore += 2
   }

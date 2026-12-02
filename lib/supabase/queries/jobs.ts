@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto"
 import type { SupabaseClient } from "@supabase/supabase-js"
 import type { Database, Json } from "@/lib/database.types"
+import type { NormalizedJobDraft } from "@/lib/jobs/brave"
 import { isJobPlatform } from "@/lib/jobs/platforms"
 import type {
   AppliedStatus,
   JobPlatform,
   JobPlatformCacheRecord,
   JobRecord,
+  JobSearchSignals,
   RecentActivityItem,
 } from "@/lib/jobs/types"
 import { APPLIED_STATUSES } from "@/lib/jobs/types"
@@ -89,6 +92,242 @@ export async function getCachedUserJobs(
     ok: true,
     jobs: (data ?? []).map(mapJobRow),
   }
+}
+
+export function computeSearchProfileHash(
+  signals: JobSearchSignals,
+  profileUpdatedAt: string
+): string {
+  const normalizedSnapshot = {
+    role: signals.role.trim().toLowerCase(),
+    skills: [...signals.skills].map((s) => s.trim().toLowerCase()).sort(),
+    techStack: [...signals.techStack].map((t) => t.trim().toLowerCase()).sort(),
+    experienceLevel: signals.experienceLevel.trim().toLowerCase(),
+    yearsOfExperience: signals.yearsOfExperience,
+    experienceSummary: signals.experienceSummary.trim().toLowerCase(),
+    educationSummary: signals.educationSummary.trim().toLowerCase(),
+    educationKeywords: [...(signals.educationKeywords ?? [])]
+      .map((e) => e.trim().toLowerCase())
+      .sort(),
+    certifications: [...(signals.certifications ?? [])]
+      .map((c) => c.trim().toLowerCase())
+      .sort(),
+    preferredLocation: signals.preferredLocation.trim().toLowerCase(),
+    jobType: signals.jobType.trim().toLowerCase(),
+    summary: (signals.summary ?? "").trim().toLowerCase(),
+    profileUpdatedAt: profileUpdatedAt.trim(),
+  }
+
+  return createHash("sha256")
+    .update(JSON.stringify(normalizedSnapshot))
+    .digest("hex")
+    .slice(0, 24)
+}
+
+export interface BraveBudgetCheckResult {
+  allowed: boolean
+  limitScope: "user" | "global" | null
+  retryAfterSeconds: number
+  userRemaining: number
+  globalRemaining: number
+}
+
+function parsePositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const parsed = Number.parseInt(raw, 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+export async function consumeBraveSearchBudget(
+  supabase: SupabaseClient<Database>
+): Promise<BraveBudgetCheckResult> {
+  const userLimit = parsePositiveIntEnv("BRAVE_SEARCH_USER_LIMIT_PER_HOUR", 8)
+  const globalLimit = parsePositiveIntEnv("BRAVE_SEARCH_GLOBAL_LIMIT_PER_HOUR", 120)
+  const windowSeconds = parsePositiveIntEnv("BRAVE_SEARCH_BUDGET_WINDOW_SECONDS", 3600)
+
+  const { data, error } = await supabase.rpc("consume_brave_search_budget", {
+    p_user_limit: userLimit,
+    p_global_limit: globalLimit,
+    p_window_seconds: windowSeconds,
+  })
+
+  if (error) {
+    if (
+      error.code === "42883" ||
+      error.message.includes("consume_brave_search_budget")
+    ) {
+      console.warn(
+        "consume_brave_search_budget RPC not yet applied; skipping DB budget check."
+      )
+      return {
+        allowed: true,
+        limitScope: null,
+        retryAfterSeconds: 0,
+        userRemaining: userLimit,
+        globalRemaining: globalLimit,
+      }
+    }
+
+    console.error("Failed to check Brave Search budget:", error.message)
+    return {
+      allowed: false,
+      limitScope: "global",
+      retryAfterSeconds: 60,
+      userRemaining: 0,
+      globalRemaining: 0,
+    }
+  }
+
+  const row = Array.isArray(data) ? data[0] : data
+  if (!row) {
+    return {
+      allowed: true,
+      limitScope: null,
+      retryAfterSeconds: 0,
+      userRemaining: userLimit,
+      globalRemaining: globalLimit,
+    }
+  }
+
+  return {
+    allowed: Boolean(row.allowed),
+    limitScope:
+      row.limit_scope === "user" || row.limit_scope === "global"
+        ? row.limit_scope
+        : null,
+    retryAfterSeconds: Number(row.retry_after_seconds ?? 0),
+    userRemaining: Number(row.user_remaining ?? 0),
+    globalRemaining: Number(row.global_remaining ?? 0),
+  }
+}
+
+export async function persistDiscoveredJobsAtomically(params: {
+  supabase: SupabaseClient<Database>
+  userId: string
+  jobs: NormalizedJobDraft[]
+  refreshedPlatforms: JobPlatform[]
+  fetchedAt: string
+  profileUpdatedAt: string
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const {
+    supabase,
+    userId,
+    jobs,
+    refreshedPlatforms,
+    fetchedAt,
+    profileUpdatedAt,
+  } = params
+
+  const rpcJobsPayload = jobs.map((draft) => ({
+    platform: draft.platform,
+    title: draft.title,
+    company: draft.company,
+    company_logo: draft.company_logo,
+    location: draft.location,
+    salary: draft.salary,
+    job_type: draft.job_type,
+    experience_level: draft.experience_level,
+    description: draft.description,
+    tags: draft.tags,
+    match_score: draft.match_score,
+    job_url: draft.job_url,
+    source_url: draft.source_url,
+  }))
+
+  const { error: rpcError } = await supabase.rpc("upsert_discovered_jobs", {
+    p_jobs: rpcJobsPayload as unknown as Json,
+    p_refreshed_platforms: refreshedPlatforms,
+    p_fetched_at: fetchedAt,
+    p_profile_updated_at: profileUpdatedAt,
+  })
+
+  if (!rpcError) {
+    return { ok: true }
+  }
+
+  // If the atomic RPC hasn't been applied yet, fall back safely without overwriting tracking fields
+  if (
+    rpcError.code !== "42883" &&
+    !rpcError.message.includes("upsert_discovered_jobs")
+  ) {
+    console.error("Failed to persist discovered jobs via RPC:", rpcError.message)
+    return {
+      ok: false,
+      error: "Fetched live jobs, but could not persist updates to Supabase.",
+    }
+  }
+
+  if (jobs.length > 0) {
+    // Omit saved_status and applied_status so ON CONFLICT DO UPDATE preserves existing tracking state
+    const upsertRows = jobs.map((draft) => ({
+      user_id: userId,
+      platform: draft.platform,
+      title: draft.title,
+      company: draft.company,
+      company_logo: draft.company_logo,
+      location: draft.location,
+      salary: draft.salary,
+      job_type: draft.job_type,
+      experience_level: draft.experience_level,
+      description: draft.description,
+      tags: draft.tags as unknown as Json,
+      match_score: draft.match_score,
+      job_url: draft.job_url,
+      source_url: draft.source_url,
+      fetched_at: fetchedAt,
+    }))
+
+    const { error: upsertError } = await supabase
+      .from("jobs")
+      .upsert(upsertRows, { onConflict: "user_id,job_url" })
+
+    if (upsertError) {
+      console.error("Failed to upsert fetched jobs:", upsertError.message)
+      return {
+        ok: false,
+        error: "Fetched live jobs, but could not persist updates to Supabase.",
+      }
+    }
+  }
+
+  if (refreshedPlatforms.length > 0) {
+    const { error: pruneError } = await supabase
+      .from("jobs")
+      .delete()
+      .eq("user_id", userId)
+      .in("platform", refreshedPlatforms)
+      .eq("saved_status", false)
+      .eq("applied_status", "not_applied")
+      .lt("fetched_at", fetchedAt)
+
+    if (pruneError) {
+      console.error("Failed to prune stale job listings:", pruneError.message)
+      return {
+        ok: false,
+        error:
+          "Fetched live jobs, but could not clean up older listings. Refresh remains eligible to retry.",
+      }
+    }
+
+    const countByPlatform = new Map<JobPlatform, number>()
+    for (const job of jobs) {
+      countByPlatform.set(job.platform, (countByPlatform.get(job.platform) ?? 0) + 1)
+    }
+
+    await upsertPlatformCacheMetadata(
+      supabase,
+      refreshedPlatforms.map((platform) => ({
+        user_id: userId,
+        platform,
+        last_fetched_at: fetchedAt,
+        profile_updated_at: profileUpdatedAt,
+        result_count: countByPlatform.get(platform) ?? 0,
+      }))
+    )
+  }
+
+  return { ok: true }
 }
 
 export async function getPlatformCacheMetadata(

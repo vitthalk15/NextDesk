@@ -21,6 +21,7 @@ interface JobsWelcomeBannerProps {
   signals: JobSearchSignals
   fromCache: boolean
   lastFetchedAt: string | null
+  hasCachedJobs: boolean
   isRefreshing: boolean
   onRefresh: () => void
 }
@@ -30,6 +31,7 @@ export function JobsWelcomeBanner({
   signals,
   fromCache,
   lastFetchedAt,
+  hasCachedJobs,
   isRefreshing,
   onRefresh,
 }: JobsWelcomeBannerProps) {
@@ -117,7 +119,11 @@ export function JobsWelcomeBanner({
             <RefreshCw
               className={cn("size-3.5", isRefreshing && "animate-spin")}
             />
-            {isRefreshing ? "Syncing..." : "Refresh Jobs"}
+            {isRefreshing
+              ? "Searching..."
+              : hasCachedJobs
+                ? "Refresh Jobs"
+                : "Search Jobs"}
           </Button>
         </div>
       </div>

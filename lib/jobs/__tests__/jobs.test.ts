@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import type { SupabaseClient } from "@supabase/supabase-js"
+import type { Database } from "@/lib/database.types"
 import {
   canonicalizeJobUrl,
+  fetchPlatformJobsFromBrave,
   isExpectedPlatformUrl,
   normalizeBraveResult,
   sanitizeHttpUrl,
@@ -11,10 +14,14 @@ import {
   buildPlatformSearchQuery,
   computeJobMatchScore,
   extractJobSearchSignals,
+  extractTagsFromText,
 } from "@/lib/jobs/profile-signals"
 import {
+  computeSearchProfileHash,
+  consumeBraveSearchBudget,
   JOBS_CACHE_TTL_MS,
   partitionPlatformsByCacheFreshness,
+  persistDiscoveredJobsAtomically,
 } from "@/lib/supabase/queries/jobs"
 import type { FullProfileData } from "@/lib/profile/types"
 import type { JobRecord } from "@/lib/jobs/types"
@@ -132,6 +139,162 @@ test("normalizeBraveResult does not fabricate missing location, salary, job_type
   assert.equal(normalized.experience_level, null)
 })
 
+test("Brave Search expansion counts only valid deduplicated job postings", async () => {
+  const signals = extractJobSearchSignals(
+    makeEmptyProfile({
+      profile: {
+        ...makeEmptyProfile().profile,
+        headline: "Backend Engineer",
+        location: "San Francisco, CA",
+      },
+    })
+  )
+
+  const makeValid = (idx: number) => ({
+    title: `Backend Engineer ${idx} at Acme`,
+    url: `https://boards.greenhouse.io/acme/jobs/${1000 + idx}`,
+    description: "Build APIs.",
+  })
+  const makeDirectory = (idx: number) => ({
+    title: `Acme Jobs ${idx}`,
+    url: `https://boards.greenhouse.io/acme${idx}/jobs`,
+    description: "Browse open positions.",
+  })
+
+  // 1. Eight valid postings stop expansion after pw (1 call)
+  let calls1 = 0
+  const res1 = await fetchPlatformJobsFromBrave("greenhouse", signals, 20, {
+    apiKeyOverride: "test-key",
+    spacingMs: 0,
+    requestExecutor: async () => {
+      calls1 += 1
+      return Array.from({ length: 8 }, (_, i) => makeValid(i))
+    },
+  })
+  assert.equal(calls1, 1)
+  assert.equal(res1.jobs.length, 8)
+
+  // 2. Eight company-directory pages do NOT stop expansion
+  let calls2 = 0
+  const res2 = await fetchPlatformJobsFromBrave("greenhouse", signals, 20, {
+    apiKeyOverride: "test-key",
+    spacingMs: 0,
+    requestExecutor: async () => {
+      calls2 += 1
+      return Array.from({ length: 8 }, (_, i) => makeDirectory(i))
+    },
+  })
+  assert.equal(calls2, 3)
+  assert.equal(res2.jobs.length, 0)
+
+  // 3. Five valid + three directory pages continue expansion to pm
+  let calls3 = 0
+  const res3 = await fetchPlatformJobsFromBrave("greenhouse", signals, 20, {
+    apiKeyOverride: "test-key",
+    spacingMs: 0,
+    requestExecutor: async (_q, freshness) => {
+      calls3 += 1
+      if (freshness === "pw") {
+        return [
+          ...Array.from({ length: 5 }, (_, i) => makeValid(i)),
+          ...Array.from({ length: 3 }, (_, i) => makeDirectory(i)),
+        ]
+      }
+      return Array.from({ length: 4 }, (_, i) => makeValid(10 + i))
+    },
+  })
+  assert.equal(calls3, 2)
+  assert.equal(res3.jobs.length, 9)
+
+  // 4. Duplicate URLs (with tracking params) count once and invalid URLs are excluded
+  let calls4 = 0
+  const res4 = await fetchPlatformJobsFromBrave("greenhouse", signals, 20, {
+    apiKeyOverride: "test-key",
+    spacingMs: 0,
+    requestExecutor: async () => {
+      calls4 += 1
+      return [
+        makeValid(1),
+        {
+          title: "Backend Engineer 1 at Acme",
+          url: "https://boards.greenhouse.io/acme/jobs/1001?utm_source=dup",
+          description: "Duplicate.",
+        },
+        {
+          title: "XSS Job",
+          url: "javascript:alert(1)",
+          description: "Invalid.",
+        },
+      ]
+    },
+  })
+  assert.equal(calls4, 3)
+  assert.equal(res4.jobs.length, 1)
+
+  // 5. Empty search results handled gracefully
+  const res5 = await fetchPlatformJobsFromBrave("greenhouse", signals, 20, {
+    apiKeyOverride: "test-key",
+    spacingMs: 0,
+    requestExecutor: async () => [],
+  })
+  assert.deepEqual(res5.jobs, [])
+})
+
+test("Skill matching & tag extraction prevent substring false positives (Go/goals, Java/JavaScript, C, React)", () => {
+  const goTags = extractTagsFromText("Achieve your career goals with us.", ["Go"])
+  assert.equal(goTags.includes("Go"), false)
+
+  const explicitGoTags = extractTagsFromText("Build microservices in Go and PostgreSQL.", ["Go"])
+  assert.equal(explicitGoTags.includes("Go"), true)
+
+  const javaTags = extractTagsFromText("Modern JavaScript and TypeScript frontend.", ["Java"])
+  assert.equal(javaTags.includes("Java"), false)
+
+  const cTags = extractTagsFromText("Cloud computing and architecture.", ["C"])
+  assert.equal(cTags.includes("C"), false)
+
+  const reactTags = extractTagsFromText("Reactive systems team.", ["React"])
+  assert.equal(reactTags.includes("React"), false)
+
+  const multiWordTags = extractTagsFromText("Applied Machine Learning engineer.", ["Machine Learning"])
+  assert.equal(multiWordTags.includes("Machine Learning"), true)
+
+  const goSignals = extractJobSearchSignals(
+    makeEmptyProfile({
+      profile: {
+        ...makeEmptyProfile().profile,
+        headline: "Backend Engineer",
+      },
+      skills: [{ id: "1", name: "Go", category: "Language", sort_order: 0 }],
+    })
+  )
+
+  // Even if "Go" were in generated tags, skill matching uses original title + description only
+  const goalsScore = computeJobMatchScore(
+    {
+      title: "Operations Manager",
+      description: "Help teams hit quarterly goals.",
+      location: null,
+      jobType: null,
+      experienceLevel: null,
+      tags: ["Go"],
+    },
+    goSignals
+  )
+  const explicitGoScore = computeJobMatchScore(
+    {
+      title: "Backend Engineer",
+      description: "Build distributed services in Go.",
+      location: null,
+      jobType: null,
+      experienceLevel: null,
+      tags: [],
+    },
+    goSignals
+  )
+  assert.ok(explicitGoScore > goalsScore + 30)
+})
+
 test("extractJobSearchSignals deduplicates skills and includes Remote preference in query", () => {
   const profile = makeEmptyProfile({
     profile: {
@@ -152,6 +315,53 @@ test("extractJobSearchSignals deduplicates skills and includes Remote preference
   const query = buildPlatformSearchQuery("lever", signals)
   assert.ok(query.includes("Remote"))
   assert.ok(query.includes("site:jobs.lever.co"))
+})
+
+test("computeSearchProfileHash produces different hashes on profile changes and same hash on equivalent inputs", () => {
+  const p1 = makeEmptyProfile({
+    profile: {
+      ...makeEmptyProfile().profile,
+      headline: "Frontend Engineer",
+      location: "Remote",
+    },
+    skills: [
+      { id: "1", name: "React", category: "Frontend", sort_order: 0 },
+      { id: "2", name: "TypeScript", category: "Language", sort_order: 1 },
+    ],
+  })
+  const p1Reordered = makeEmptyProfile({
+    profile: {
+      ...makeEmptyProfile().profile,
+      headline: "Frontend Engineer",
+      location: "remote ",
+    },
+    skills: [
+      { id: "2", name: "TypeScript", category: "Language", sort_order: 0 },
+      { id: "1", name: "react", category: "Frontend", sort_order: 1 },
+    ],
+  })
+  const p2Updated = makeEmptyProfile({
+    profile: {
+      ...makeEmptyProfile().profile,
+      headline: "Backend Engineer",
+      location: "New York",
+      updated_at: "2026-12-02T00:00:00.000Z",
+    },
+    skills: [{ id: "1", name: "Go", category: "Language", sort_order: 0 }],
+  })
+
+  const h1 = computeSearchProfileHash(extractJobSearchSignals(p1), p1.profile.updated_at)
+  const h1b = computeSearchProfileHash(
+    extractJobSearchSignals(p1Reordered),
+    p1Reordered.profile.updated_at
+  )
+  const h2 = computeSearchProfileHash(
+    extractJobSearchSignals(p2Updated),
+    p2Updated.profile.updated_at
+  )
+
+  assert.equal(h1, h1b)
+  assert.notEqual(h1, h2)
 })
 
 test("computeJobMatchScore is deterministic, bounded 0-100, and does not inflate empty profiles", () => {
@@ -239,7 +449,6 @@ test("partitionPlatformsByCacheFreshness respects 6h TTL, empty result caches, a
     },
   ]
 
-  // Empty successful fetch on lever is cached via platformCaches; workable is expired; wellfound never fetched
   const res = partitionPlatformsByCacheFreshness(
     cachedJobs,
     ["greenhouse", "lever", "workable", "wellfound"],
@@ -275,7 +484,6 @@ test("partitionPlatformsByCacheFreshness respects 6h TTL, empty result caches, a
   assert.deepEqual(res.freshPlatforms, ["greenhouse", "lever"])
   assert.deepEqual(res.stalePlatforms, ["workable", "wellfound"])
 
-  // Updating profile invalidates fresh caches
   const afterProfileUpdate = partitionPlatformsByCacheFreshness(
     cachedJobs,
     ["greenhouse", "lever"],
@@ -302,4 +510,102 @@ test("partitionPlatformsByCacheFreshness respects 6h TTL, empty result caches, a
   )
   assert.deepEqual(afterProfileUpdate.freshPlatforms, [])
   assert.deepEqual(afterProfileUpdate.stalePlatforms, ["greenhouse", "lever"])
+})
+
+test("persistDiscoveredJobsAtomically preserves saved/applied state and blocks freshness update on prune error", async () => {
+  const upsertedPayloads: unknown[] = []
+  let cacheUpsertCalled = false
+
+  // Simulate fallback mode (RPC missing) where prune fails
+  const mockSupabasePruneFail = {
+    rpc: async () => ({
+      data: null,
+      error: { code: "42883", message: "function upsert_discovered_jobs does not exist" },
+    }),
+    from: (table: string) => {
+      if (table === "jobs") {
+        return {
+          upsert: async (rows: unknown[]) => {
+            upsertedPayloads.push(...rows)
+            return { error: null }
+          },
+          delete: () => ({
+            eq: () => ({
+              in: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    lt: async () => ({ error: { message: "delete failed" } }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }
+      }
+      if (table === "job_platform_caches") {
+        return {
+          upsert: async () => {
+            cacheUpsertCalled = true
+            return { error: null }
+          },
+        }
+      }
+      throw new Error(`Unexpected table: ${table}`)
+    },
+  } as unknown as SupabaseClient<Database>
+
+  const failRes = await persistDiscoveredJobsAtomically({
+    supabase: mockSupabasePruneFail,
+    userId: "u1",
+    jobs: [
+      {
+        platform: "greenhouse",
+        title: "Engineer",
+        company: "Acme",
+        company_logo: null,
+        location: "Remote",
+        salary: null,
+        job_type: "Full-time",
+        experience_level: null,
+        description: "Desc",
+        tags: [],
+        match_score: 80,
+        job_url: "https://boards.greenhouse.io/acme/jobs/1",
+        source_url: "https://boards.greenhouse.io/acme/jobs/1",
+      },
+    ],
+    refreshedPlatforms: ["greenhouse"],
+    fetchedAt: "2026-12-02T12:00:00.000Z",
+    profileUpdatedAt: "2026-12-01T00:00:00.000Z",
+  })
+
+  assert.equal(failRes.ok, false)
+  assert.equal(cacheUpsertCalled, false)
+  // Discovery-only upsert never includes saved_status or applied_status
+  const row = upsertedPayloads[0] as Record<string, unknown>
+  assert.equal("saved_status" in row, false)
+  assert.equal("applied_status" in row, false)
+})
+
+test("consumeBraveSearchBudget reports user and global rate limits cleanly", async () => {
+  const userLimitedClient = {
+    rpc: async () => ({
+      data: [
+        {
+          allowed: false,
+          limit_scope: "user",
+          retry_after_seconds: 1200,
+          user_remaining: 0,
+          global_remaining: 100,
+        },
+      ],
+      error: null,
+    }),
+  } as unknown as SupabaseClient<Database>
+
+  const res = await consumeBraveSearchBudget(userLimitedClient)
+  assert.equal(res.allowed, false)
+  assert.equal(res.limitScope, "user")
+  assert.equal(res.retryAfterSeconds, 1200)
+  assert.equal(res.globalRemaining, 100)
 })

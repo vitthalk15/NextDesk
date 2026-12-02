@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useTransition } from "react"
 import Image from "next/image"
-import { CheckCircle2, ExternalLink } from "lucide-react"
+import { CheckCircle2, ExternalLink, Search, ShieldCheck } from "lucide-react"
 import {
   getJobsPageData,
   toggleSaveJob,
@@ -15,6 +15,7 @@ import { JobsWelcomeBanner } from "@/components/jobs/jobs-welcome-banner"
 import { PlatformSelector } from "@/components/jobs/platform-selector"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Card, CardContent } from "@/components/ui/card"
 import {
   Dialog,
   DialogContent,
@@ -23,6 +24,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
 import { toast } from "@/components/ui/toast"
 import { PLATFORM_CONFIG } from "@/lib/jobs/platforms"
 import { JOB_PLATFORMS, type JobPlatform, type JobRecord } from "@/lib/jobs/types"
@@ -56,6 +58,12 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
   const [savingIds, setSavingIds] = useState<Record<string, boolean>>({})
   const [confirmApplyJob, setConfirmApplyJob] = useState<JobRecord | null>(null)
   const [isConfirmingApply, setIsConfirmingApply] = useState(false)
+  const [searchDialogOpen, setSearchDialogOpen] = useState(false)
+  const [reviewRole, setReviewRole] = useState(initialData.signals.role)
+  const [reviewLocation, setReviewLocation] = useState(
+    initialData.signals.preferredLocation
+  )
+  const [reviewJobType, setReviewJobType] = useState(initialData.signals.jobType)
   const [isPending, startTransition] = useTransition()
 
   // Tracks the job opened via "Apply Now" until the user returns to this tab
@@ -108,14 +116,20 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
     }
   }, [])
 
-  function runPlatformFetch(
-    nextPlatforms: JobPlatform[],
-    options?: { forceRefresh?: boolean; showToast?: boolean }
-  ) {
+  function runConfirmedSearch(options?: { forceRefresh?: boolean }) {
+    const overrides = {
+      role: reviewRole.trim() || undefined,
+      location: reviewLocation.trim() || undefined,
+      jobType: reviewJobType.trim() || undefined,
+    }
+
     startTransition(async () => {
       const res = await getJobsPageData({
-        platforms: nextPlatforms,
-        forceRefresh: options?.forceRefresh,
+        platforms: selectedPlatforms,
+        overrides,
+        forceRefresh: options?.forceRefresh ?? true,
+        allowExternalSearch: true,
+        userConfirmed: true,
       })
       if (!res.success || !res.data) {
         setData((prev) => ({
@@ -127,12 +141,14 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
 
       setData(res.data)
       setCurrentPage(1)
+      setSearchDialogOpen(false)
 
-      if (options?.showToast && !res.data.jobsError) {
+      if (!res.data.jobsError) {
         toast.add({
+          id: "jobs-search-complete",
           type: "success",
-          title: "Job matches refreshed",
-          description: `Loaded ${res.data.jobs.length} matches across ${nextPlatforms.length} ${nextPlatforms.length === 1 ? "platform" : "platforms"}.`,
+          title: "Job search complete",
+          description: `Loaded ${res.data.jobs.length} matches across ${selectedPlatforms.length} ${selectedPlatforms.length === 1 ? "platform" : "platforms"}.`,
         })
       }
     })
@@ -142,6 +158,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
     const isCurrentlySelected = selectedPlatforms.includes(platform)
     if (isCurrentlySelected && selectedPlatforms.length === 1) {
       toast.add({
+        id: "platform-required",
         type: "info",
         title: "At least one platform required",
         description:
@@ -156,18 +173,36 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
 
     setSelectedPlatforms(nextPlatforms)
     setCurrentPage(1)
-    runPlatformFetch(nextPlatforms)
+
+    // Filter cached jobs without triggering an unconfirmed external Brave Search
+    startTransition(async () => {
+      const res = await getJobsPageData({
+        platforms: nextPlatforms,
+        allowExternalSearch: false,
+      })
+      if (res.success && res.data) {
+        setData(res.data)
+      }
+    })
   }
 
   function handleSelectAllPlatforms() {
     const all = [...JOB_PLATFORMS]
     setSelectedPlatforms(all)
     setCurrentPage(1)
-    runPlatformFetch(all)
+    startTransition(async () => {
+      const res = await getJobsPageData({
+        platforms: all,
+        allowExternalSearch: false,
+      })
+      if (res.success && res.data) {
+        setData(res.data)
+      }
+    })
   }
 
-  function handleRefresh() {
-    runPlatformFetch(selectedPlatforms, { forceRefresh: true, showToast: true })
+  function handleOpenSearchConsent() {
+    setSearchDialogOpen(true)
   }
 
   async function handleToggleSave(job: JobRecord) {
@@ -316,8 +351,9 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
         signals={data.signals}
         fromCache={data.fromCache}
         lastFetchedAt={data.lastFetchedAt}
+        hasCachedJobs={data.jobs.length > 0}
         isRefreshing={isPending}
-        onRefresh={handleRefresh}
+        onRefresh={handleOpenSearchConsent}
       />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_300px] lg:items-start">
@@ -329,6 +365,37 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
             onTogglePlatform={handleTogglePlatform}
             onSelectAll={handleSelectAllPlatforms}
           />
+
+          {data.requiresSearchConsent && !data.jobsError && (
+            <Card className="gap-0 rounded-xl border-[#168BFF]/30 bg-sky-50/40 py-0 shadow-none">
+              <CardContent className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                    <ShieldCheck className="size-4 text-[#168BFF]" />
+                    {data.jobs.length === 0
+                      ? "Ready to search live job boards"
+                      : "Fresh job search available"}
+                  </div>
+                  <p className="text-xs leading-relaxed text-slate-600">
+                    Review your search terms ({reviewRole}
+                    {reviewLocation ? ` · ${reviewLocation}` : ""} ·{" "}
+                    {reviewJobType}) before sending them to Brave Search. Your
+                    full profile and resume are never transmitted.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="lg"
+                  disabled={isPending}
+                  onClick={handleOpenSearchConsent}
+                  className="h-9 shrink-0 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
+                >
+                  <Search className="size-3.5" />
+                  Review & Search Jobs
+                </Button>
+              </CardContent>
+            </Card>
+          )}
 
           <JobList
             jobs={data.jobs}
@@ -348,9 +415,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
               setCurrentPage(1)
             }}
             onPageChange={setCurrentPage}
-            onRetry={() =>
-              runPlatformFetch(selectedPlatforms, { forceRefresh: true })
-            }
+            onRetry={handleOpenSearchConsent}
             onResetFilters={() => {
               setActiveTab("all")
               setSearchQuery("")
@@ -451,6 +516,130 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
             >
               <CheckCircle2 className="size-3.5" />
               {isConfirmingApply ? "Saving..." : "Yes, I applied"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Explicit Search Consent & Criteria Review Dialog */}
+      <Dialog
+        open={searchDialogOpen}
+        onOpenChange={(open) => {
+          if (!isPending) {
+            setSearchDialogOpen(open)
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader className="space-y-2">
+            <DialogTitle className="flex items-center gap-2 font-sans text-base font-semibold text-slate-900">
+              <ShieldCheck className="size-4 text-[#168BFF]" />
+              Review & Confirm Job Search
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed text-slate-600">
+              Only the search terms below (plus your top relevant skills and
+              selected platforms) will be sent to Brave Search. Your full profile
+              and resume are never shared.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-1">
+            <div className="space-y-1">
+              <label
+                htmlFor="job-search-role"
+                className="text-xs font-medium text-slate-700"
+              >
+                Target Role
+              </label>
+              <Input
+                id="job-search-role"
+                value={reviewRole}
+                onChange={(e) => setReviewRole(e.target.value)}
+                placeholder="e.g. Senior Frontend Engineer"
+                className="h-9 text-xs"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label
+                  htmlFor="job-search-location"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Location / Remote
+                </label>
+                <Input
+                  id="job-search-location"
+                  value={reviewLocation}
+                  onChange={(e) => setReviewLocation(e.target.value)}
+                  placeholder="e.g. Remote, San Francisco"
+                  className="h-9 text-xs"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="job-search-type"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Job Type
+                </label>
+                <Input
+                  id="job-search-type"
+                  value={reviewJobType}
+                  onChange={(e) => setReviewJobType(e.target.value)}
+                  placeholder="e.g. Full-time, Internship"
+                  className="h-9 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 text-xs text-slate-600">
+              <div className="font-medium text-slate-800">
+                Selected Platforms ({selectedPlatforms.length}):{" "}
+                <span className="font-normal text-slate-600">
+                  {selectedPlatforms
+                    .map((p) => PLATFORM_CONFIG[p].name)
+                    .join(", ")}
+                </span>
+              </div>
+              {data.signals.techStack.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  <span className="text-[11px] text-slate-500">Skills:</span>
+                  {data.signals.techStack.slice(0, 5).map((tech) => (
+                    <Badge
+                      key={tech}
+                      variant="secondary"
+                      className="rounded-md bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700"
+                    >
+                      {tech}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2 sm:gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              disabled={isPending}
+              onClick={() => setSearchDialogOpen(false)}
+              className="h-9 rounded-lg border-slate-200 bg-white px-4 text-xs font-medium text-slate-700"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="lg"
+              disabled={isPending}
+              onClick={() => runConfirmedSearch({ forceRefresh: true })}
+              className="h-9 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
+            >
+              <Search className="size-3.5" />
+              {isPending ? "Searching..." : "Confirm & Search Jobs"}
             </Button>
           </DialogFooter>
         </DialogContent>
