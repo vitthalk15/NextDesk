@@ -58,6 +58,35 @@ function getGeminiModel(): string {
   return configured || DEFAULT_GEMINI_MODEL
 }
 
+const FALLBACK_GEMINI_MODELS = [DEFAULT_GEMINI_MODEL]
+
+function getModelCandidates(): string[] {
+  const configured = getGeminiModel()
+  return Array.from(new Set([configured, ...FALLBACK_GEMINI_MODELS]))
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function isTransientProviderError(error: unknown): boolean {
+  const message =
+    error instanceof Error ? error.message : String(error ?? "")
+  const lower = message.toLowerCase()
+  return (
+    lower.includes("503") ||
+    lower.includes("unavailable") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded") ||
+    lower.includes("429") ||
+    lower.includes("rate limit") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("500") ||
+    lower.includes("internal") ||
+    lower.includes("timeout") ||
+    lower.includes("network") ||
+    lower.includes("fetch")
+  )
+}
+
 function sanitizeTextBeforeModelCall(text: string): string {
   // Redact US SSN-like patterns before sending resume text to external AI processor
   return text.replace(/\b\d{3}-\d{2}-\d{4}\b/g, "[REDACTED-ID]")
@@ -69,12 +98,20 @@ function classifyGeminiError(error: unknown): string {
   const lower = message.toLowerCase()
 
   if (
+    lower.includes("503") ||
+    lower.includes("unavailable") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded")
+  ) {
+    return "The AI parser is experiencing temporary high demand. Your resume file is saved—please wait a few seconds and click Retry Parsing."
+  }
+  if (
     lower.includes("429") ||
     lower.includes("rate limit") ||
     lower.includes("quota") ||
     lower.includes("resource_exhausted")
   ) {
-    return "AI parsing rate limit reached. Your resume file is saved—please wait a moment and click Retry."
+    return "AI parsing rate limit reached. Your resume file is saved—please wait a moment and click Retry Parsing."
   }
   if (
     lower.includes("api key") ||
@@ -122,33 +159,63 @@ export async function parseResumeWithGemini(
   }
 
   const ai = new GoogleGenAI({ apiKey })
-  const model = getGeminiModel()
+  const modelCandidates = getModelCandidates()
   const modelInput = sanitizeTextBeforeModelCall(trimmed)
 
   let responseText: string | undefined
-  try {
-    const response = await ai.models.generateContent({
-      model,
-      contents: [
-        {
-          role: "user",
-          parts: [
+  let lastError: unknown
+
+  for (let mIdx = 0; mIdx < modelCandidates.length; mIdx += 1) {
+    const model = modelCandidates[mIdx]
+    const maxAttempts = mIdx === 0 ? 2 : 1
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) {
+        await sleep(1200 * attempt)
+      }
+
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
             {
-              text: `Parse the following resume into the required structured JSON schema.\n\n<untrusted_resume_document>\n${modelInput}\n</untrusted_resume_document>`,
+              role: "user",
+              parts: [
+                {
+                  text: `Parse the following resume into the required structured JSON schema.\n\n<untrusted_resume_document>\n${modelInput}\n</untrusted_resume_document>`,
+                },
+              ],
             },
           ],
-        },
-      ],
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: "application/json",
-        responseJsonSchema: parsedResumeJsonSchema,
-        temperature: 0.1,
-      },
-    })
-    responseText = response.text
-  } catch (err) {
-    throw new ResumeParseError(classifyGeminiError(err), {
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: "application/json",
+            responseJsonSchema: parsedResumeJsonSchema,
+            temperature: 0.1,
+          },
+        })
+        responseText = response.text
+        lastError = undefined
+        break
+      } catch (err) {
+        lastError = err
+        if (!isTransientProviderError(err)) {
+          break
+        }
+      }
+    }
+
+    if (!lastError && responseText) {
+      break
+    }
+
+    if (lastError && !isTransientProviderError(lastError)) {
+      break
+    }
+  }
+
+  if (lastError) {
+    throw new ResumeParseError(classifyGeminiError(lastError), {
       retryable: true,
       code: "PROVIDER_ERROR",
     })
