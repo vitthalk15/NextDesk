@@ -110,11 +110,11 @@ export function OnboardingDialog({
                 type="button"
                 onClick={() => void signOut()}
                 disabled={signingOut}
-                className="cursor-pointer text-xs font-medium text-slate-400 transition hover:text-slate-700 disabled:opacity-50"
+                className="cursor-pointer text-xs font-medium text-slate-700 transition hover:text-slate-900 disabled:opacity-50"
               >
                 {signingOut ? "Signing out..." : "Sign out"}
               </button>
-              <span className="text-[11px] font-medium text-slate-400">
+              <span className="text-[11px] font-medium text-slate-700">
                 {userEmail}
               </span>
             </DialogFooter>
@@ -127,7 +127,7 @@ export function OnboardingDialog({
                   <HugeiconsIcon icon={SparklesIcon} size={12} strokeWidth={2} />
                   Welcome to NextDesk
                 </Badge>
-                <span className="truncate text-[11px] text-slate-400">
+                <span className="truncate text-[11px] text-slate-700">
                   {userEmail}
                 </span>
               </div>
@@ -172,7 +172,7 @@ export function OnboardingDialog({
                 type="button"
                 onClick={() => void signOut()}
                 disabled={signingOut}
-                className="cursor-pointer text-xs font-medium text-slate-400 transition hover:text-slate-700 disabled:opacity-50"
+                className="cursor-pointer text-xs font-medium text-slate-700 transition hover:text-slate-900 disabled:opacity-50"
               >
                 {signingOut ? "Signing out..." : "Sign out"}
               </button>

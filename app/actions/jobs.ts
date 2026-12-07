@@ -6,6 +6,7 @@ import {
   BraveSearchError,
   fetchJobsAcrossPlatforms,
 } from "@/lib/jobs/brave"
+import { buildJobsFlightKey } from "@/lib/jobs/flight-key"
 import {
   buildPlatformSearchQuery,
   extractJobSearchSignals,
@@ -146,7 +147,13 @@ export async function getJobsPageData(options?: {
     signals,
     profileData.profile.updated_at
   )
-  const flightKey = `${user.id}:${profileHash}:${[...selectedPlatforms].sort().join(",")}:${Boolean(options?.forceRefresh)}:${allowExternalSearch}`
+  const flightKey = buildJobsFlightKey({
+    userId: user.id,
+    profileHash,
+    platforms: selectedPlatforms,
+    forceRefresh: Boolean(options?.forceRefresh),
+    allowExternalSearch,
+  })
 
   const existingFlight = inFlightUserFetches.get(flightKey)
   if (existingFlight) {
@@ -263,54 +270,29 @@ async function executeGetJobsPageData(params: {
     }
   }
 
-  // 4. Enforce atomic DB-backed per-user and shared Brave API request budgets
-  const budget = await consumeBraveSearchBudget(supabase)
-  if (!budget.allowed) {
-    const waitMinutes = Math.max(1, Math.ceil(budget.retryAfterSeconds / 60))
-    const limitMessage =
-      budget.limitScope === "user"
-        ? `You have reached your hourly job search limit. Please try again in ~${waitMinutes} min (retry after ${budget.retryAfterSeconds}s).`
-        : `Shared job search capacity is temporarily full. Please try again in ~${waitMinutes} min (retry after ${budget.retryAfterSeconds}s).`
-
-    const fallbackJobs = allCachedJobs.filter((j) =>
-      selectedPlatforms.includes(j.platform)
-    )
-    return {
-      success: true,
-      data: {
-        jobs: fallbackJobs,
-        selectedPlatforms,
-        stalePlatforms,
-        requiresSearchConsent: false,
-        signals,
-        queries,
-        profileData,
-        recentActivity: buildRecentActivity({
-          jobs: allCachedJobs,
-          profileUpdatedAt: profileData.profile.updated_at,
-          hasResume: profileData.hasResume,
-        }),
-        fromCache: fallbackJobs.length > 0,
-        lastFetchedAt: latestFetchedAt,
-        platformErrors: {},
-        fetchWarning:
-          fallbackJobs.length > 0
-            ? `${limitMessage} Showing your cached matches.`
-            : undefined,
-        jobsError: fallbackJobs.length === 0 ? limitMessage : undefined,
-      },
-    }
-  }
-
-  // 5. Fetch stale/requested platforms from Brave Search API and persist atomically
+  // 4. Fetch stale/requested platforms. Budget is charged immediately before
+  //    every outbound Brave HTTP request, including retries, inside the client.
+  // 5. Persist only platforms whose search finished. A denied or partial
+  //    refresh must not mark the cache fresh.
   let platformErrors: Partial<Record<JobPlatform, string>> = {}
   let fetchWarning: string | undefined = tableMissingWarning
+  let searchFailureMessage: string | undefined
   let ephemeralJobs: JobRecord[] = []
 
   try {
-    const braveResult = await fetchJobsAcrossPlatforms(platformsToFetch, signals)
+    const braveResult = await fetchJobsAcrossPlatforms(
+      platformsToFetch,
+      signals,
+      {
+        chargeBudget: () => consumeBraveSearchBudget(supabase),
+      }
+    )
     Object.assign(queries, braveResult.queries)
     platformErrors = braveResult.platformErrors
+    if (braveResult.budgetDeniedMessage) {
+      searchFailureMessage = braveResult.budgetDeniedMessage
+      fetchWarning = braveResult.budgetDeniedMessage
+    }
 
     if (!cachedRes.ok) {
       const nowIso = new Date().toISOString()
@@ -337,7 +319,7 @@ async function executeGetJobsPageData(params: {
       }))
     } else {
       const nowIso = new Date().toISOString()
-      const refreshedPlatforms = platformsToFetch.filter((p) => !platformErrors[p])
+      const refreshedPlatforms = braveResult.completedPlatforms
 
       const persistRes = await persistDiscoveredJobsAtomically({
         supabase,
@@ -349,6 +331,7 @@ async function executeGetJobsPageData(params: {
       })
 
       if (!persistRes.ok) {
+        searchFailureMessage = persistRes.error
         fetchWarning = persistRes.error
       }
     }
@@ -388,6 +371,7 @@ async function executeGetJobsPageData(params: {
       }
     }
 
+    searchFailureMessage = message
     fetchWarning = `${message} Showing your previously cached matches instead.`
   }
 
@@ -412,6 +396,7 @@ async function executeGetJobsPageData(params: {
         platformErrors,
         fetchWarning:
           `${tableMissingWarning} Showing live Brave Search results without database caching/saving until the migration is applied.`,
+        jobsError: searchFailureMessage,
       },
     }
   }
@@ -458,6 +443,7 @@ async function executeGetJobsPageData(params: {
       lastFetchedAt: latestMeta.latestFetchedAt,
       platformErrors,
       fetchWarning,
+      jobsError: searchFailureMessage,
     },
   }
 }

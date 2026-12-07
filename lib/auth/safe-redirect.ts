@@ -28,6 +28,25 @@ export function getSafeRedirectUrl(
     return fallbackUrl
   }
 
+  const hashIndex = next.indexOf("#")
+  const beforeHash = hashIndex === -1 ? next : next.slice(0, hashIndex)
+  const queryIndex = beforeHash.indexOf("?")
+  const rawPath = queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex)
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(rawPath)
+  } catch {
+    return fallbackUrl
+  }
+  if (
+    hasUnsafeCharacters(decodedPath) ||
+    decodedPath.includes("\\") ||
+    decodedPath.includes("//") ||
+    /(^|\/)\.\.(\/|$)/.test(decodedPath)
+  ) {
+    return fallbackUrl
+  }
+
   try {
     const resolved = new URL(next, trustedOrigin)
     if (

@@ -569,11 +569,7 @@ export type Database = {
         Returns: boolean
       }
       consume_brave_search_budget: {
-        Args: {
-          p_global_limit?: number
-          p_user_limit?: number
-          p_window_seconds?: number
-        }
+        Args: Record<PropertyKey, never>
         Returns: {
           allowed: boolean
           global_remaining: number

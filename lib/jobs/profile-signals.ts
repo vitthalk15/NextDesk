@@ -362,13 +362,18 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-function containsTerm(haystackLower: string, termLower: string): boolean {
+export function containsTerm(haystackLower: string, termLower: string): boolean {
   const clean = termLower.trim()
   if (!clean) return false
-  // Use token boundaries so "go" does not match "goals", "java" does not match "javascript",
-  // and trailing punctuation (e.g. "Go.") still matches, while supporting "C++", "C#", ".NET".
-  const prefixBoundary = clean.startsWith(".") ? "(?:^|[^a-z0-9+#.])" : "(?:^|[^a-z0-9+#])"
-  const suffixBoundary = "(?=$|[^a-z0-9+#])"
+  // Hyphen is part of the token, so "go" does not match "go-to-market" or "goals",
+  // "c" does not match "c-level", and "java" does not match "javascript".
+  // Punctuation such as "Go." still matches. "C++", "C#", and ".NET" match themselves.
+  const prefixBoundary = clean.startsWith(".")
+    ? "(?:^|[^a-z0-9+#.\\-])"
+    : "(?:^|[^a-z0-9+#\\-])"
+  const suffixBoundary = clean.startsWith(".")
+    ? "(?=$|[^a-z0-9+#.\\-])"
+    : "(?=$|[^a-z0-9+#\\-])"
   const pattern = new RegExp(
     `${prefixBoundary}${escapeRegex(clean)}${suffixBoundary}`,
     "i"

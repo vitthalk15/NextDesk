@@ -132,74 +132,95 @@ export interface BraveBudgetCheckResult {
   globalRemaining: number
 }
 
-function parsePositiveIntEnv(name: string, fallback: number): number {
-  const raw = process.env[name]?.trim()
-  if (!raw) return fallback
-  const parsed = Number.parseInt(raw, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+const DENIED_BUDGET: BraveBudgetCheckResult = {
+  allowed: false,
+  limitScope: "global",
+  retryAfterSeconds: 60,
+  userRemaining: 0,
+  globalRemaining: 0,
+}
+
+function isVerifiedLocalDevelopment(): boolean {
+  return (
+    process.env.NODE_ENV === "development" &&
+    process.env.NEXTDESK_VERIFIED_LOCAL === "true"
+  )
+}
+
+function isMissingBudgetFunction(error: { code?: string; message?: string }): boolean {
+  const message = error.message ?? ""
+  return (
+    error.code === "42883" ||
+    error.code === "PGRST202" ||
+    message.includes("consume_brave_search_budget") ||
+    message.includes("Could not find the function")
+  )
+}
+
+function readBudgetRow(value: unknown): BraveBudgetCheckResult | null {
+  if (!value || typeof value !== "object") return null
+  const row = value as Record<string, unknown>
+  if (typeof row.allowed !== "boolean") return null
+  if (
+    row.limit_scope !== null &&
+    row.limit_scope !== "user" &&
+    row.limit_scope !== "global"
+  ) {
+    return null
+  }
+  const retryAfterSeconds = Number(row.retry_after_seconds)
+  const userRemaining = Number(row.user_remaining)
+  const globalRemaining = Number(row.global_remaining)
+  if (
+    !Number.isFinite(retryAfterSeconds) ||
+    !Number.isFinite(userRemaining) ||
+    !Number.isFinite(globalRemaining)
+  ) {
+    return null
+  }
+  return {
+    allowed: row.allowed,
+    limitScope:
+      row.limit_scope === "user" || row.limit_scope === "global"
+        ? row.limit_scope
+        : null,
+    retryAfterSeconds,
+    userRemaining,
+    globalRemaining,
+  }
 }
 
 export async function consumeBraveSearchBudget(
   supabase: SupabaseClient<Database>
 ): Promise<BraveBudgetCheckResult> {
-  const userLimit = parsePositiveIntEnv("BRAVE_SEARCH_USER_LIMIT_PER_HOUR", 8)
-  const globalLimit = parsePositiveIntEnv("BRAVE_SEARCH_GLOBAL_LIMIT_PER_HOUR", 120)
-  const windowSeconds = parsePositiveIntEnv("BRAVE_SEARCH_BUDGET_WINDOW_SECONDS", 3600)
-
-  const { data, error } = await supabase.rpc("consume_brave_search_budget", {
-    p_user_limit: userLimit,
-    p_global_limit: globalLimit,
-    p_window_seconds: windowSeconds,
-  })
+  const { data, error } = await supabase.rpc("consume_brave_search_budget")
 
   if (error) {
-    if (
-      error.code === "42883" ||
-      error.message.includes("consume_brave_search_budget")
-    ) {
+    if (isMissingBudgetFunction(error) && isVerifiedLocalDevelopment()) {
       console.warn(
-        "consume_brave_search_budget RPC not yet applied; skipping DB budget check."
+        "consume_brave_search_budget RPC is missing in verified local development; budget check skipped."
       )
       return {
         allowed: true,
         limitScope: null,
         retryAfterSeconds: 0,
-        userRemaining: userLimit,
-        globalRemaining: globalLimit,
+        userRemaining: 8,
+        globalRemaining: 120,
       }
     }
 
     console.error("Failed to check Brave Search budget:", error.message)
-    return {
-      allowed: false,
-      limitScope: "global",
-      retryAfterSeconds: 60,
-      userRemaining: 0,
-      globalRemaining: 0,
-    }
+    return DENIED_BUDGET
   }
 
   const row = Array.isArray(data) ? data[0] : data
-  if (!row) {
-    return {
-      allowed: true,
-      limitScope: null,
-      retryAfterSeconds: 0,
-      userRemaining: userLimit,
-      globalRemaining: globalLimit,
-    }
+  const parsed = readBudgetRow(row)
+  if (!parsed) {
+    console.error("Brave Search budget RPC returned an invalid result.")
+    return DENIED_BUDGET
   }
 
-  return {
-    allowed: Boolean(row.allowed),
-    limitScope:
-      row.limit_scope === "user" || row.limit_scope === "global"
-        ? row.limit_scope
-        : null,
-    retryAfterSeconds: Number(row.retry_after_seconds ?? 0),
-    userRemaining: Number(row.user_remaining ?? 0),
-    globalRemaining: Number(row.global_remaining ?? 0),
-  }
+  return parsed
 }
 
 export async function persistDiscoveredJobsAtomically(params: {
