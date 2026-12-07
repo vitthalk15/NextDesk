@@ -91,6 +91,96 @@ export type Database = {
           sort_order?: number
           start_date?: string | null
           updated_at?: string
+          user_id: string
+        }
+        Relationships: []
+      }
+      job_platform_caches: {
+        Row: {
+          last_fetched_at: string
+          platform: string
+          profile_updated_at: string
+          result_count: number
+          user_id: string
+        }
+        Insert: {
+          last_fetched_at?: string
+          platform: string
+          profile_updated_at?: string
+          result_count?: number
+          user_id: string
+        }
+        Update: {
+          last_fetched_at?: string
+          platform?: string
+          profile_updated_at?: string
+          result_count?: number
+          user_id?: string
+        }
+        Relationships: []
+      }
+      jobs: {
+        Row: {
+          applied_status: string
+          company: string
+          company_logo: string | null
+          created_at: string
+          description: string | null
+          experience_level: string | null
+          fetched_at: string
+          id: string
+          job_type: string | null
+          job_url: string
+          location: string | null
+          match_score: number
+          platform: string
+          salary: string | null
+          saved_status: boolean
+          source_url: string | null
+          tags: Json
+          title: string
+          user_id: string
+        }
+        Insert: {
+          applied_status?: string
+          company: string
+          company_logo?: string | null
+          created_at?: string
+          description?: string | null
+          experience_level?: string | null
+          fetched_at?: string
+          id?: string
+          job_type?: string | null
+          job_url: string
+          location?: string | null
+          match_score?: number
+          platform: string
+          salary?: string | null
+          saved_status?: boolean
+          source_url?: string | null
+          tags?: Json
+          title: string
+          user_id: string
+        }
+        Update: {
+          applied_status?: string
+          company?: string
+          company_logo?: string | null
+          created_at?: string
+          description?: string | null
+          experience_level?: string | null
+          fetched_at?: string
+          id?: string
+          job_type?: string | null
+          job_url?: string
+          location?: string | null
+          match_score?: number
+          platform?: string
+          salary?: string | null
+          saved_status?: boolean
+          source_url?: string | null
+          tags?: Json
+          title?: string
           user_id?: string
         }
         Relationships: []
@@ -478,7 +568,30 @@ export type Database = {
         }
         Returns: boolean
       }
+      consume_brave_search_budget: {
+        Args: {
+          p_global_limit?: number
+          p_user_limit?: number
+          p_window_seconds?: number
+        }
+        Returns: {
+          allowed: boolean
+          global_remaining: number
+          limit_scope: string | null
+          retry_after_seconds: number
+          user_remaining: number
+        }[]
+      }
       set_primary_resume: { Args: { p_resume_id: string }; Returns: undefined }
+      upsert_discovered_jobs: {
+        Args: {
+          p_fetched_at: string
+          p_jobs: Json
+          p_profile_updated_at?: string
+          p_refreshed_platforms: string[]
+        }
+        Returns: number
+      }
     }
     Enums: {
       [_ in never]: never
