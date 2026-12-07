@@ -27,6 +27,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { toast } from "@/components/ui/toast"
 import { PLATFORM_CONFIG } from "@/lib/jobs/platforms"
+import { confirmedSearchDialogResult } from "@/lib/jobs/search-dialog"
 import { JOB_PLATFORMS, type JobPlatform, type JobRecord } from "@/lib/jobs/types"
 import { cn } from "@/lib/utils"
 
@@ -59,6 +60,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
   const [confirmApplyJob, setConfirmApplyJob] = useState<JobRecord | null>(null)
   const [isConfirmingApply, setIsConfirmingApply] = useState(false)
   const [searchDialogOpen, setSearchDialogOpen] = useState(false)
+  const [searchDialogError, setSearchDialogError] = useState<string | null>(null)
   const [reviewRole, setReviewRole] = useState(initialData.signals.role)
   const [reviewLocation, setReviewLocation] = useState(
     initialData.signals.preferredLocation
@@ -123,6 +125,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
       jobType: reviewJobType.trim() || undefined,
     }
 
+    setSearchDialogError(null)
     startTransition(async () => {
       const res = await getJobsPageData({
         platforms: selectedPlatforms,
@@ -131,26 +134,31 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
         allowExternalSearch: true,
         userConfirmed: true,
       })
-      if (!res.success || !res.data) {
-        setData((prev) => ({
-          ...prev,
-          jobsError: res.error ?? "Failed to load job matches.",
-        }))
+      const outcome = confirmedSearchDialogResult({
+        success: res.success && Boolean(res.data),
+        error: res.error,
+        jobsError: res.data?.jobsError,
+      })
+      if (!outcome.closeDialog) {
+        setSearchDialogError(outcome.dialogError)
+        if (res.success && res.data) {
+          setData(res.data)
+        }
         return
       }
 
+      if (!res.data) return
       setData(res.data)
       setCurrentPage(1)
+      setSearchDialogError(null)
       setSearchDialogOpen(false)
 
-      if (!res.data.jobsError) {
-        toast.add({
-          id: "jobs-search-complete",
-          type: "success",
-          title: "Job search complete",
-          description: `Loaded ${res.data.jobs.length} matches across ${selectedPlatforms.length} ${selectedPlatforms.length === 1 ? "platform" : "platforms"}.`,
-        })
-      }
+      toast.add({
+        id: "jobs-search-complete",
+        type: "success",
+        title: "Job search complete",
+        description: `Loaded ${res.data.jobs.length} matches across ${selectedPlatforms.length} ${selectedPlatforms.length === 1 ? "platform" : "platforms"}.`,
+      })
     })
   }
 
@@ -527,6 +535,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
         onOpenChange={(open) => {
           if (!isPending) {
             setSearchDialogOpen(open)
+            if (!open) setSearchDialogError(null)
           }
         }}
       >
@@ -618,6 +627,14 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
                 </div>
               )}
             </div>
+            {searchDialogError ? (
+              <p
+                role="alert"
+                className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs leading-relaxed text-red-800"
+              >
+                {searchDialogError}
+              </p>
+            ) : null}
           </div>
 
           <DialogFooter className="gap-2 sm:gap-2">
@@ -639,7 +656,7 @@ export function JobsDashboard({ initialData }: JobsDashboardProps) {
               className="h-9 rounded-lg bg-[#168BFF] px-4 text-xs font-medium text-white hover:bg-[#0f7ae5]"
             >
               <Search className="size-3.5" />
-              {isPending ? "Searching..." : "Confirm & Search Jobs"}
+              {isPending ? "Searching..." : searchDialogError ? "Retry search" : "Confirm & Search Jobs"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -74,7 +74,7 @@ export function SidebarUserMenu({ user }: { user: SidebarUser }) {
               <span className="truncate text-[13px] font-semibold text-slate-900">
                 {user.displayName}
               </span>
-              <span className="truncate text-[11px] text-slate-500">
+              <span className="truncate text-[11px] text-slate-700">
                 {user.displayEmail || "Signed in"}
               </span>
             </div>
@@ -110,7 +110,7 @@ export function SidebarUserMenu({ user }: { user: SidebarUser }) {
                     <span className="truncate text-xs font-semibold text-slate-900">
                       {user.displayName}
                     </span>
-                    <span className="truncate text-[11px] text-slate-500">
+                    <span className="truncate text-[11px] text-slate-700">
                       {user.displayEmail || "Authenticated user"}
                     </span>
                   </div>
@@ -149,7 +149,7 @@ export function SidebarUserMenu({ user }: { user: SidebarUser }) {
               onClick={handleSignOut}
               disabled={signingOut}
               variant="destructive"
-              className="cursor-pointer rounded-lg px-2 py-1.5 text-[13px]"
+              className="cursor-pointer rounded-lg px-2 py-1.5 text-[13px] text-[#b91c1c] focus:text-[#b91c1c]"
             >
               {signingOut ? (
                 <Spinner className="size-3.5" />

@@ -18,6 +18,31 @@ export class BraveSearchError extends Error {
   }
 }
 
+export interface BraveBudgetDecision {
+  allowed: boolean
+  limitScope: "user" | "global" | null
+  retryAfterSeconds: number
+}
+
+export type BraveBudgetCharger = () => Promise<BraveBudgetDecision>
+
+export class BraveBudgetExceededError extends BraveSearchError {
+  limitScope: "user" | "global" | null
+  retryAfterSeconds: number
+
+  constructor(decision: BraveBudgetDecision) {
+    const wait = Math.max(1, decision.retryAfterSeconds)
+    const message =
+      decision.limitScope === "user"
+        ? `You have reached your hourly job search limit. Please try again in ${wait}s.`
+        : `Shared job search capacity is temporarily full. Please try again in ${wait}s.`
+    super(message, 429)
+    this.name = "BraveBudgetExceededError"
+    this.limitScope = decision.limitScope
+    this.retryAfterSeconds = decision.retryAfterSeconds
+  }
+}
+
 interface BraveWebResult {
   title?: string
   url?: string
@@ -489,17 +514,30 @@ export function normalizeBraveResult(
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function executeBraveRequest(
+export async function executeBraveRequest(
   query: string,
   freshness: "pw" | "pm",
   count: number,
-  apiKey: string
+  apiKey: string,
+  options?: {
+    chargeBudget?: BraveBudgetCharger
+    fetchImpl?: typeof fetch
+  }
 ): Promise<BraveWebResult[]> {
   const trimmedQuery = query.trim()
   if (!trimmedQuery || trimmedQuery.length > 400) {
     throw new BraveSearchError("Invalid job search query.", 400)
   }
 
+  const chargeBudget = options?.chargeBudget
+  if (!chargeBudget) {
+    throw new BraveSearchError(
+      "Brave Search budget enforcement is unavailable.",
+      403
+    )
+  }
+
+  const fetchImpl = options?.fetchImpl ?? fetch
   const params = new URLSearchParams({
     q: trimmedQuery,
     freshness,
@@ -508,9 +546,14 @@ async function executeBraveRequest(
   })
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    const decision = await chargeBudget()
+    if (!decision.allowed) {
+      throw new BraveBudgetExceededError(decision)
+    }
+
     let response: Response
     try {
-      response = await fetch(`${BRAVE_WEB_SEARCH_ENDPOINT}?${params}`, {
+      response = await fetchImpl(`${BRAVE_WEB_SEARCH_ENDPOINT}?${params}`, {
         method: "GET",
         headers: {
           Accept: "application/json",
@@ -593,11 +636,33 @@ export async function fetchPlatformJobsFromBrave(
     requestExecutor?: BraveRequestExecutor
     apiKeyOverride?: string
     spacingMs?: number
+    chargeBudget?: BraveBudgetCharger
   }
-): Promise<{ query: string; jobs: NormalizedJobDraft[] }> {
+): Promise<{ query: string; jobs: NormalizedJobDraft[]; incompleteReason?: string }> {
   const apiKey = options?.apiKeyOverride ?? getBraveApiKey()
-  const runRequest = options?.requestExecutor ?? executeBraveRequest
+  const runRequest =
+    options?.requestExecutor ??
+    ((query, freshness, requestCount, key) =>
+      executeBraveRequest(query, freshness, requestCount, key, {
+        chargeBudget: options?.chargeBudget,
+      }))
   const spacingMs = options?.spacingMs ?? 1100
+  let incompleteReason: string | undefined
+
+  const runGuarded = async (
+    query: string,
+    freshness: "pw" | "pm"
+  ): Promise<BraveWebResult[]> => {
+    try {
+      return await runRequest(query, freshness, count, apiKey)
+    } catch (err) {
+      if (err instanceof BraveBudgetExceededError) {
+        incompleteReason = err.message
+        return []
+      }
+      throw err
+    }
+  }
 
   // Primary query: platform sites + quoted role + high-signal skill + location (if set), past week
   const primaryQuery = buildPlatformSearchQuery(platform, signals, {
@@ -617,16 +682,17 @@ export async function fetchPlatformJobsFromBrave(
   }
 
   let usedQuery = primaryQuery
-  addResults(await runRequest(primaryQuery, "pw", count, apiKey))
+  addResults(await runGuarded(primaryQuery, "pw"))
 
-  // Expand to past month when fewer than 8 valid job postings are found
-  if (mergedValidByUrl.size < 8) {
+  // Expand to past month when fewer than 8 valid job postings are found.
+  // Directory pages and invalid URLs never enter mergedValidByUrl.
+  if (!incompleteReason && mergedValidByUrl.size < 8) {
     if (spacingMs > 0) await sleep(spacingMs)
-    addResults(await runRequest(primaryQuery, "pm", count, apiKey))
+    addResults(await runGuarded(primaryQuery, "pm"))
   }
 
   // Broaden once to unquoted role without strict location/skill filter when still under 5 valid postings
-  if (mergedValidByUrl.size < 5) {
+  if (!incompleteReason && mergedValidByUrl.size < 5) {
     const relaxedQuery = buildPlatformSearchQuery(platform, signals, {
       includeLocation: false,
       includeSkills: false,
@@ -635,11 +701,15 @@ export async function fetchPlatformJobsFromBrave(
     if (relaxedQuery !== primaryQuery) {
       if (spacingMs > 0) await sleep(spacingMs)
       usedQuery = relaxedQuery
-      addResults(await runRequest(relaxedQuery, "pm", count, apiKey))
+      addResults(await runGuarded(relaxedQuery, "pm"))
     }
   }
 
-  return { query: usedQuery, jobs: Array.from(mergedValidByUrl.values()) }
+  return {
+    query: usedQuery,
+    jobs: Array.from(mergedValidByUrl.values()),
+    incompleteReason,
+  }
 }
 
 const GENERIC_ATS_IMAGE_PATTERNS = [
@@ -779,26 +849,47 @@ async function enrichCompanyLogos(jobs: NormalizedJobDraft[]): Promise<void> {
 
 export async function fetchJobsAcrossPlatforms(
   platforms: JobPlatform[],
-  signals: JobSearchSignals
+  signals: JobSearchSignals,
+  options?: {
+    chargeBudget?: BraveBudgetCharger
+    spacingMs?: number
+  }
 ): Promise<{
   jobs: NormalizedJobDraft[]
   queries: Record<string, string>
   platformErrors: Partial<Record<JobPlatform, string>>
+  completedPlatforms: JobPlatform[]
+  budgetDeniedMessage?: string
 }> {
+  if (!options?.chargeBudget) {
+    throw new BraveSearchError(
+      "Brave Search budget enforcement is unavailable.",
+      403
+    )
+  }
+
   const uniquePlatforms = Array.from(new Set(platforms))
   const allJobs: NormalizedJobDraft[] = []
   const queries: Record<string, string> = {}
   const platformErrors: Partial<Record<JobPlatform, string>> = {}
+  const completedPlatforms: JobPlatform[] = []
   const seenUrls = new Set<string>()
+  let budgetDeniedMessage: string | undefined
+  const spacingMs = options.spacingMs ?? 1100
 
-  // Execute sequentially with 1.1s spacing to stay cleanly within Brave Search QPS limits
+  // Execute sequentially with spacing to stay within Brave Search QPS limits.
+  // Each HTTP attempt charges budget inside executeBraveRequest.
   for (let i = 0; i < uniquePlatforms.length; i += 1) {
-    if (i > 0) {
-      await sleep(1100)
+    if (budgetDeniedMessage) break
+    if (i > 0 && spacingMs > 0) {
+      await sleep(spacingMs)
     }
     const platform = uniquePlatforms[i]
     try {
-      const outcome = await fetchPlatformJobsFromBrave(platform, signals)
+      const outcome = await fetchPlatformJobsFromBrave(platform, signals, 20, {
+        chargeBudget: options.chargeBudget,
+        spacingMs,
+      })
       queries[platform] = outcome.query
       for (const job of outcome.jobs) {
         if (!seenUrls.has(job.job_url)) {
@@ -806,12 +897,27 @@ export async function fetchJobsAcrossPlatforms(
           allJobs.push(job)
         }
       }
+      if (outcome.incompleteReason) {
+        budgetDeniedMessage = outcome.incompleteReason
+        platformErrors[platform] = outcome.incompleteReason
+        break
+      }
+      completedPlatforms.push(platform)
     } catch (err) {
+      if (err instanceof BraveBudgetExceededError) {
+        budgetDeniedMessage = err.message
+        platformErrors[platform] = err.message
+        break
+      }
       platformErrors[platform] =
         err instanceof Error
           ? err.message
           : "Failed to fetch jobs for this platform."
     }
+  }
+
+  if (budgetDeniedMessage && allJobs.length === 0 && completedPlatforms.length === 0) {
+    throw new BraveSearchError(budgetDeniedMessage, 429)
   }
 
   if (
@@ -828,5 +934,11 @@ export async function fetchJobsAcrossPlatforms(
 
   allJobs.sort((a, b) => b.match_score - a.match_score)
 
-  return { jobs: allJobs, queries, platformErrors }
+  return {
+    jobs: allJobs,
+    queries,
+    platformErrors,
+    completedPlatforms,
+    budgetDeniedMessage,
+  }
 }

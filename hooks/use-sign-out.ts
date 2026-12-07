@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
+import { decideSignOut } from "@/lib/auth/sign-out-result"
 import { toast } from "@/components/ui/toast"
 import { createClient } from "@/lib/supabase/client"
 
@@ -21,14 +22,13 @@ export function useSignOut() {
     try {
       const supabase = createClient()
       const { error } = await supabase.auth.signOut()
+      const decision = decideSignOut({ error })
 
-      if (error) {
+      if (!decision.navigate) {
         toast.add({
           type: "error",
           title: "Unable to sign out",
-          description:
-            error.message ||
-            "Your session could not be closed. Please try again.",
+          description: decision.message,
         })
         inFlightRef.current = false
         setSigningOut(false)
@@ -39,14 +39,11 @@ export function useSignOut() {
       router.refresh()
       return true
     } catch (err) {
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : "Something went wrong while signing out. Please try again."
+      const decision = decideSignOut({ error: null, thrown: err })
       toast.add({
         type: "error",
         title: "Unable to sign out",
-        description: message,
+        description: decision.navigate ? "Unable to sign out." : decision.message,
       })
       inFlightRef.current = false
       setSigningOut(false)

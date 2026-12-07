@@ -267,7 +267,7 @@ async function assertSafeDocxZipArchive(buffer: Buffer): Promise<void> {
   }
 }
 
-function extractHrefLinksFromHtml(html: string): string[] {
+export function extractHrefLinksFromHtml(html: string): string[] {
   const links: string[] = []
   const parser = new Parser(
     {
@@ -287,7 +287,7 @@ function extractHrefLinksFromHtml(html: string): string[] {
   return links
 }
 
-function reconstructPdfLines(pages: StructuredTextItem[][]): string {
+export function reconstructPdfLines(pages: StructuredTextItem[][]): string {
   const allLines: string[] = []
 
   for (const pageItems of pages) {
@@ -348,7 +348,7 @@ function reconstructPdfLines(pages: StructuredTextItem[][]): string {
   return allLines.join("\n")
 }
 
-function validateAndAppendLinks(rawBody: string, links: string[]): string {
+export function validateAndAppendLinks(rawBody: string, links: string[]): string {
   const cleanBody = rawBody.replace(/\u0000/g, "").trim()
   if (cleanBody.replace(/\s+/g, "").length < MIN_BODY_TEXT_CHARS) {
     throw new Error(

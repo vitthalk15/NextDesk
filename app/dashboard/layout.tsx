@@ -84,7 +84,9 @@ async function DashboardOnboardingGate({
 
 export default function DashboardLayout({
   children,
-}: LayoutProps<"/dashboard">) {
+}: {
+  children: ReactNode
+}) {
   return (
     <TooltipProvider delay={100}>
       <SidebarProvider style={dashboardSidebarTheme}>

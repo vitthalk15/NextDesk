@@ -132,6 +132,17 @@ function classifyGeminiError(error: unknown): string {
   return `Resume parsing failed: ${message}`
 }
 
+export function readModelJson(responseText: string): unknown {
+  try {
+    return JSON.parse(responseText)
+  } catch {
+    throw new ResumeParseError(
+      "The AI parser returned malformed JSON output. Please retry parsing.",
+      { retryable: true, code: "MALFORMED_JSON" }
+    )
+  }
+}
+
 export async function parseResumeWithGemini(
   rawText: string
 ): Promise<ParsedResumeOutput> {
@@ -228,15 +239,7 @@ export async function parseResumeWithGemini(
     )
   }
 
-  let parsedJson: unknown
-  try {
-    parsedJson = JSON.parse(responseText)
-  } catch {
-    throw new ResumeParseError(
-      "The AI parser returned malformed JSON output. Please retry parsing.",
-      { retryable: true, code: "MALFORMED_JSON" }
-    )
-  }
+  const parsedJson = readModelJson(responseText)
 
   const validated = parsedResumeSchema.safeParse(parsedJson)
   if (!validated.success) {

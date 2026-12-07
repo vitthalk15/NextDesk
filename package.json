@@ -9,7 +9,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "tsx --test lib/auth/__tests__/*.test.ts lib/jobs/__tests__/*.test.ts lib/profile/__tests__/*.test.ts lib/resume/__tests__/*.test.ts lib/security/__tests__/*.test.ts lib/ui/__tests__/*.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -49,6 +50,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.4.6",
     "tailwindcss": "4.3.3",
+    "tsx": "4.20.6",
     "typescript": "^5"
   }
 }
